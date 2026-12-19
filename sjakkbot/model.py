@@ -25,7 +25,7 @@ uten å endre eller kaste én eneste parameter!
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Dict, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -232,16 +232,38 @@ def parameter_breakdown(model: AlphaZeroNet) -> Dict[str, int]:
     }
 
 
-def prepare_5x5_model_for_8x8(model: AlphaZeroNet, unseen_start_channel: int = 15) -> AlphaZeroNet:
-    """Klargjør en 5x5-trent modell for overføring til 8x8 ved å nullstille utrente kanaler.
+def prepare_5x5_model_for_8x8(
+    model: AlphaZeroNet,
+    unseen_start_channel: int = 15,
+    calibration_states: Optional[Sequence[object]] = None,
+) -> AlphaZeroNet:
+    """Klargjør en 5x5-trent modell for overføring til 8x8.
 
-    Under 5x5-trening er kanal 15..19 (rokaderettigheter og en passant) alltid 0.0,
-    slik at vektene deres i `stem_conv` forblir tilfeldige. Hvis de ikke nullstilles
-    før 8x8, vil 1.0 på rokadekanalene sprøyte tilfeldig støy inn i hele nettverket.
-    Ved å sette dem til 0.0 bevares 5x5-kunnskapen rent, og kanalene lærer normalt
-    videre så snart 8x8-treningen starter!
+    Gjør to kirurgiske justeringer uten å ødelegge 5x5-kunnskapen:
+    1. Nullstiller vektene til kanal 15..19 (rokade + en passant) i `stem_conv`,
+       siden de var 0.0 under hele 5x5-treningen og ellers sprøyter tilfeldig støy.
+    2. Hvis `calibration_states` (f.eks. symmetriske/balanserte 8x8-stillinger) gis inn,
+       sentreres det ene bias-leddet `value_fc2.bias` slik at gjennomsnittlig 8x8-verdi
+       starter på `0.0` (midt i det lineære området av `tanh` i stedet for klemt mot ±1).
     """
     if unseen_start_channel < model.in_channels:
         with torch.no_grad():
             model.stem_conv.weight[:, unseen_start_channel:, :, :].zero_()
+
+    if calibration_states:
+        device = next(model.parameters()).device
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad():
+                x = torch.from_numpy(encode_states(calibration_states)).to(device)
+                _, values = model(x)
+                # Beregn gjennomsnittlig pre-tanh-forskyvning og trekk den fra bias
+                pre_tanh = torch.atanh(values.float().clamp(-0.9999, 0.9999))
+                offset = float(pre_tanh.mean().item())
+                model.value_fc2.bias.sub_(offset)
+        finally:
+            if was_training:
+                model.train()
+
     return model

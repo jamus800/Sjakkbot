@@ -15,7 +15,7 @@ from sjakkbot.chess8x8 import (  # noqa: E402
 from sjakkbot.evaluate import GreedyMaterialAgent, RandomAgent, play_match_vs_agent  # noqa: E402
 from sjakkbot.game import BLACK, WHITE  # noqa: E402
 from sjakkbot.mcts import MCTS, MCTSConfig  # noqa: E402
-from sjakkbot.model import AlphaZeroNet  # noqa: E402
+from sjakkbot.model import AlphaZeroNet, prepare_5x5_model_for_8x8  # noqa: E402
 
 
 def test_initial_8x8_position_and_symmetry() -> None:
@@ -93,6 +93,11 @@ def test_mcts_and_alphazero_net_on_8x8() -> None:
     """Beviser at AlphaZeroNet + Batched MCTS + Evaluering fungerer sømløst på 8x8."""
     torch.manual_seed(0)
     model = AlphaZeroNet(num_res_blocks=1, num_channels=16)
+
+    # Sentrering av value-bias på lik 8x8-startstilling skal gi verdi ~0.0
+    prepare_5x5_model_for_8x8(model, calibration_states=[Chess8x8State.initial()])
+    _, calibrated_val = model.predict(Chess8x8State.initial())
+    assert abs(calibrated_val) < 1e-4
 
     # 8x8 matt i 1 (Hvit dronning på f7# eller tårn på a8#)
     mate_state = Chess8x8State.from_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1")
