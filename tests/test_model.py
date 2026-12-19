@@ -176,11 +176,11 @@ def test_model_can_overfit_small_batch() -> None:
     target_value = torch.tensor([1.0, -1.0, 0.0, 1.0], dtype=torch.float32)
 
     model = AlphaZeroNet(num_res_blocks=2, num_channels=32)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
 
     model.train()
     initial_loss = None
-    for _ in range(60):
+    for _ in range(80):
         optimizer.zero_grad()
         logits, values = model(x)
         total_loss, value_loss, policy_loss = compute_alphazero_loss(
@@ -189,6 +189,7 @@ def test_model_can_overfit_small_batch() -> None:
         if initial_loss is None:
             initial_loss = total_loss.item()
         total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         optimizer.step()
 
     assert initial_loss is not None

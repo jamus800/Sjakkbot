@@ -18,5 +18,6 @@ Vi starter med **5×5-sjakk (Gardner's Minichess)** for å raskt se at verdifunk
   - `game.py` — 5×5 Gardner-sjakk med lovlige trekk, kanonisk perspektiv og AlphaZeros 73-plans trekk-koding.
   - `encoding.py` — Oversetter brettet til en 20-kanals tensor (felles for 5×5 og 8×8).
   - `model.py` — Brettstørrelse-uavhengig AlphaZero ResNet (~2,56M parametere, 8 blokker × 128 kanaler) som kan overføres direkte fra 5×5 til 8×8.
+  - `mcts.py` — Batched Monte Carlo Tree Search (PUCT, Dirichlet-støy, lat barn-generering og parallell GPU-batching).
 - `tests/` — Automatiske tester for å sikre at spillreglene og AI-modulene er uten bugs.
 - `notebooks/` — Tynne Jupyter/Colab-notebooks for å kjøre tester og trening på Colab GPU.
