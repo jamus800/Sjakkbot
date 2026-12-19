@@ -1,14 +1,15 @@
-"""Komplett AlphaZero-treningsløkke med automatisk Google Drive-lagring og resume.
+"""Komplett AlphaZero-treningsløkke for både 5x5 og full 8x8-sjakk (med 5x5 -> 8x8 overføring).
 
 Hver iterasjon gjør fire tydelige steg:
-1. **Selvspill (`play_selfplay_games`):** Modellen spiller f.eks. 128 parallelle
-   5x5-partier mot seg selv med Batched MCTS og lagrer alle trekkene i ReplayBuffer.
+1. **Selvspill (`play_selfplay_games`):** Modellen spiller f.eks. 64–256 parallelle
+   partier mot seg selv med Batched MCTS (på 1 eller flere CPU-arbeidere mot GPU)
+   og lagrer alle trekkene i ReplayBuffer.
 2. **Trening (`train_on_buffer`):** Vi trekker tilfeldige minibatches fra bufferet
    og oppdaterer de 2,56M vektene med `AdamW`, FP16 Tensor Cores og gradient clipping.
 3. **Evaluering (hver N-te runde):** Måler ekte spillestyrke mot Random,
-   Materiell-1ply og Materiell-2ply på faste parvise åpninger.
+   Materiell-1ply og (valgfritt) Materiell-2ply på faste parvise åpninger.
 4. **Atomisk checkpointing:** Lagrer modell, optimizer, replay buffer og historikk
-   til Google Drive etter HVER runde slik at treningen trygt kan gjenopptas senere.
+   etter HVER runde slik at treningen trygt kan gjenopptas senere.
 """
 
 from __future__ import annotations
@@ -17,13 +18,14 @@ import json
 import os
 import time
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
 
 from sjakkbot.encoding import NUM_INPUT_PLANES
 from sjakkbot.evaluate import (
+    Agent,
     GreedyMaterialAgent,
     MinimaxMaterialAgent,
     RandomAgent,
@@ -31,25 +33,65 @@ from sjakkbot.evaluate import (
 )
 from sjakkbot.game import ACTION_SIZE, BOARD_SIZE
 from sjakkbot.mcts import MCTSConfig
-from sjakkbot.model import AlphaZeroNet, compute_alphazero_loss, count_parameters
+from sjakkbot.model import (
+    AlphaZeroNet,
+    compute_alphazero_loss,
+    count_parameters,
+    prepare_5x5_model_for_8x8,
+)
 from sjakkbot.replay_buffer import ReplayBuffer
-from sjakkbot.selfplay import SelfPlayConfig, play_selfplay_games
+from sjakkbot.selfplay import SelfPlayConfig, make_initial_state_fn, play_selfplay_games
+
+
+def _board_geometry(board_mode: str) -> Tuple[int, int]:
+    """Returnerer `(board_size, action_size)` for enten '5x5' eller '8x8'."""
+    mode = board_mode.strip().lower()
+    if mode == "5x5":
+        return BOARD_SIZE, ACTION_SIZE
+    if mode == "8x8":
+        from sjakkbot.chess8x8 import ACTION_SIZE_8X8, BOARD_SIZE_8X8
+
+        return BOARD_SIZE_8X8, ACTION_SIZE_8X8
+    raise ValueError(f"Ugyldig board_mode={board_mode!r}. Velg '5x5' eller '8x8'.")
+
+
+def _build_eval_opponents(names: Tuple[str, ...]) -> List[Agent]:
+    registry = {
+        "random": RandomAgent,
+        "material_1ply": GreedyMaterialAgent,
+        "material_2ply": MinimaxMaterialAgent,
+    }
+    opponents: List[Agent] = []
+    for raw_name in names:
+        key = raw_name.strip().lower()
+        if key not in registry:
+            raise ValueError(
+                f"Ukjent eval-motstander {raw_name!r}. Gyldige valg: {sorted(registry.keys())}"
+            )
+        opponents.append(registry[key]())
+    return opponents
 
 
 @dataclass
 class TrainConfig:
-    """Alle treningsinnstillinger samlet på ett sted (lett å justere fra Colab)."""
+    """Alle treningsinnstillinger samlet på ett sted (støtter både 5x5 og 8x8)."""
 
-    # Selvspill (optimalisert fra Celle 8-målingen på Tesla T4)
+    # Brettmodus og valgfri overføring fra tidligere modell (f.eks. 5x5 -> 8x8)
+    board_mode: str = "5x5"
+    init_weights_path: Optional[str] = None
+    prepare_5x5_transfer: bool = True
+
+    # Selvspill
     games_per_iteration: int = 128
     parallel_games: int = 128
+    num_workers: int = 1            # >1 bruker flere CPU-kjerner mot GPU (f.eks. 4–6 på L4)
     num_simulations: int = 128
     c_puct: float = 1.5
-    dirichlet_alpha: float = 0.5
+    dirichlet_alpha: float = 0.5    # 0.5 på 5x5, 0.3 på 8x8
     dirichlet_epsilon: float = 0.25
-    temp_threshold_ply: int = 12
-    max_plies: int = 150
-    max_halfmove_clock: int = 50
+    temp_threshold_ply: int = 12    # 12 på 5x5, 24 på 8x8
+    max_plies: int = 150            # 150 på 5x5, 200 på 8x8
+    max_halfmove_clock: int = 50    # 50 på 5x5, 100 på 8x8
 
     # Replay buffer og gradient-oppdatering
     replay_buffer_capacity: int = 80_000
@@ -64,18 +106,61 @@ class TrainConfig:
     eval_every: int = 2
     eval_games: int = 20
     eval_simulations: int = 64
+    eval_max_plies: Optional[int] = None
+    eval_opponents: Tuple[str, ...] = ("random", "material_1ply", "material_2ply")
 
     # Lagring og reproduserbarhet
     checkpoint_dir: str = "checkpoints/5x5_v1"
     snapshot_every: int = 5
     seed: int = 42
 
+    @classmethod
+    def for_8x8(
+        cls,
+        checkpoint_dir: str = "/content/checkpoints/8x8_v1",
+        init_weights_path: Optional[str] = "anchors/5x5_v1_anchor_iter5.pt",
+        **overrides: Any,
+    ) -> "TrainConfig":
+        """Anbefalte standardinnstillinger for 8x8-selvspilltrening (fra 5x5-ankeret)."""
+        defaults: Dict[str, Any] = {
+            "board_mode": "8x8",
+            "init_weights_path": init_weights_path,
+            "prepare_5x5_transfer": True,
+            "games_per_iteration": 64,
+            "parallel_games": 64,
+            "num_workers": 1,
+            "num_simulations": 100,
+            "c_puct": 1.5,
+            "dirichlet_alpha": 0.3,
+            "dirichlet_epsilon": 0.25,
+            "temp_threshold_ply": 24,
+            "max_plies": 200,
+            "max_halfmove_clock": 100,
+            "replay_buffer_capacity": 150_000,
+            "batch_size": 256,
+            "train_steps_per_iteration": 250,
+            "learning_rate": 5e-4,  # Skånsom LR ved videreutvikling fra forankret 5x5-modell
+            "weight_decay": 1e-4,
+            "max_grad_norm": 1.0,
+            "use_amp": True,
+            "eval_every": 2,
+            "eval_games": 10,
+            "eval_simulations": 64,
+            "eval_max_plies": 160,
+            "eval_opponents": ("random", "material_1ply"),
+            "checkpoint_dir": checkpoint_dir,
+            "snapshot_every": 5,
+            "seed": 42,
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
 
 def load_model_from_checkpoint(
     filepath: str,
     device: Optional[torch.device] = None,
 ) -> AlphaZeroNet:
-    """Laster inn en lagret `AlphaZeroNet` fra enten `latest.pt` eller en snapshot-fil."""
+    """Laster inn en lagret `AlphaZeroNet` fra enten `latest.pt`, snapshot eller ankerfil."""
     target_device = device if device is not None else torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -88,7 +173,7 @@ def load_model_from_checkpoint(
 
 
 class Trainer:
-    """Styrer hele AlphaZero-treningen med full støtte for lagring og gjenopptakelse."""
+    """Styrer hele AlphaZero-treningen med støtte for 5x5, 8x8, overføring og gjenopptakelse."""
 
     def __init__(
         self,
@@ -103,6 +188,7 @@ class Trainer:
         history: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.config = config
+        self.board_size, self.action_size = _board_geometry(config.board_mode)
         self.device = device if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
@@ -114,8 +200,8 @@ class Trainer:
         )
         self.buffer = buffer if buffer is not None else ReplayBuffer(
             capacity=config.replay_buffer_capacity,
-            state_shape=(NUM_INPUT_PLANES, BOARD_SIZE, BOARD_SIZE),
-            action_size=ACTION_SIZE,
+            state_shape=(NUM_INPUT_PLANES, self.board_size, self.board_size),
+            action_size=self.action_size,
         )
         self.iteration = iteration
         self.total_games = total_games
@@ -134,7 +220,9 @@ class Trainer:
         model_kwargs: Optional[Dict[str, Any]] = None,
         device: Optional[torch.device] = None,
     ) -> "Trainer":
-        """Gjenopptar automatisk fra `latest.pt` hvis den finnes, ellers starter fra bunnen av."""
+        """Gjenopptar fra `latest.pt` hvis den finnes; ellers starter fra `init_weights_path` eller scratch."""
+        board_size, action_size = _board_geometry(config.board_mode)
+        expected_shape = (NUM_INPUT_PLANES, board_size, board_size)
         target_device = device if device is not None else torch.device(
             "cuda" if torch.cuda.is_available() else "cpu"
         )
@@ -162,11 +250,17 @@ class Trainer:
 
             if os.path.exists(buffer_path):
                 buffer = ReplayBuffer.load(buffer_path, capacity=config.replay_buffer_capacity)
+                if buffer.state_shape != expected_shape or buffer.action_size != action_size:
+                    raise ValueError(
+                        f"ReplayBuffer i {buffer_path} har form {buffer.state_shape}/{buffer.action_size}, "
+                        f"som ikke matcher board_mode={config.board_mode!r} ({expected_shape}/{action_size}). "
+                        f"Bruk en egen checkpoint_dir for 8x8!"
+                    )
             else:
                 buffer = ReplayBuffer(
                     capacity=config.replay_buffer_capacity,
-                    state_shape=(NUM_INPUT_PLANES, BOARD_SIZE, BOARD_SIZE),
-                    action_size=ACTION_SIZE,
+                    state_shape=expected_shape,
+                    action_size=action_size,
                 )
 
             iteration = int(payload.get("iteration", 0))
@@ -175,7 +269,7 @@ class Trainer:
             history = list(payload.get("history", []))
 
             print(
-                f"[Resume] Gjenopptok fra iterasjon {iteration} "
+                f"[Resume {config.board_mode}] Gjenopptok fra iterasjon {iteration} "
                 f"({total_games:,} partier, buffer={len(buffer):,} stillinger) "
                 f"fra {latest_path}"
             )
@@ -191,12 +285,47 @@ class Trainer:
                 history=history,
             )
 
+        # Ingen eksisterende latest.pt -> start fra forhåndstrent anker hvis oppgitt
+        if config.init_weights_path:
+            if not os.path.exists(config.init_weights_path):
+                raise FileNotFoundError(
+                    f"Fant ikke init_weights_path={config.init_weights_path!r}. "
+                    f"Kjør Celle 2 (git pull) eller sjekk filstien!"
+                )
+            payload = torch.load(
+                config.init_weights_path, map_location=target_device, weights_only=False
+            )
+            model_cfg = payload.get("model_config", {})
+            model = AlphaZeroNet(**model_cfg).to(target_device)
+            model.load_state_dict(payload["model_state_dict"])
+
+            if config.board_mode.strip().lower() == "8x8" and config.prepare_5x5_transfer:
+                from sjakkbot.chess8x8 import Chess8x8State
+
+                prepare_5x5_model_for_8x8(
+                    model,
+                    calibration_states=[Chess8x8State.initial()],
+                )
+                print(
+                    f"[Overføring 5x5 -> 8x8] Lastet forankrede vekter fra {config.init_weights_path} "
+                    f"({count_parameters(model):,} param.), nullstilte rokadekanaler og kalibrerte "
+                    f"8x8-verdihodet på {target_device}. Lagrer til: {config.checkpoint_dir}"
+                )
+            else:
+                print(
+                    f"[Init fra vekter ({config.board_mode})] Lastet {config.init_weights_path} "
+                    f"({count_parameters(model):,} param.) på {target_device}. "
+                    f"Lagrer til: {config.checkpoint_dir}"
+                )
+            return cls(model=model, config=config, device=target_device)
+
         kwargs = model_kwargs if model_kwargs is not None else {}
         torch.manual_seed(config.seed)
         model = AlphaZeroNet(**kwargs).to(target_device)
         print(
-            f"[Ny trening] Opprettet AlphaZeroNet ({count_parameters(model):,} parametere) "
-            f"på {target_device}. Lagrer checkpoints til: {config.checkpoint_dir}"
+            f"[Ny trening ({config.board_mode})] Opprettet AlphaZeroNet "
+            f"({count_parameters(model):,} parametere) på {target_device}. "
+            f"Lagrer checkpoints til: {config.checkpoint_dir}"
         )
         return cls(model=model, config=config, device=target_device)
 
@@ -256,13 +385,23 @@ class Trainer:
         }
 
     def evaluate_model(self) -> Dict[str, Any]:
-        """Evaluerer gjeldende modell mot Random, Materiell-1ply og Materiell-2ply."""
+        """Evaluerer gjeldende modell mot valgte målestokk-boter på riktig brettstørrelse."""
         eval_mcts_cfg = MCTSConfig(
             num_simulations=self.config.eval_simulations,
             c_puct=self.config.c_puct,
-            use_amp=False,  # Evaluering har små batcher (<=20), der FP32 er raskest på T4
+            use_amp=False,  # Evaluering har små batcher (<=20), der FP32 er raskest
         )
-        opponents = [RandomAgent(), GreedyMaterialAgent(), MinimaxMaterialAgent()]
+        eval_max_plies = (
+            self.config.eval_max_plies
+            if self.config.eval_max_plies is not None
+            else self.config.max_plies
+        )
+        init_fn = make_initial_state_fn(
+            self.config.board_mode,
+            max_plies=eval_max_plies,
+            max_halfmove_clock=self.config.max_halfmove_clock,
+        )
+        opponents = _build_eval_opponents(self.config.eval_opponents)
         eval_summary: Dict[str, Any] = {}
 
         for opp in opponents:
@@ -274,6 +413,7 @@ class Trainer:
                 mcts_config=eval_mcts_cfg,
                 opening_plies=2,
                 rng=np.random.default_rng(12345),
+                initial_state_fn=init_fn,
             )
             eval_summary[opp.name] = {
                 "score": res.score,
@@ -286,7 +426,7 @@ class Trainer:
         return eval_summary
 
     def save_checkpoint(self, save_snapshot: bool = False) -> str:
-        """Lagrer full treningsstatus atomisk (trygt mot avbrudd i Google Drive)."""
+        """Lagrer full treningsstatus atomisk (trygt mot avbrudd)."""
         os.makedirs(self.config.checkpoint_dir, exist_ok=True)
         latest_path = os.path.join(self.config.checkpoint_dir, "latest.pt")
         buffer_path = os.path.join(self.config.checkpoint_dir, "replay_buffer.npz")
@@ -296,6 +436,7 @@ class Trainer:
             "iteration": self.iteration,
             "total_games": self.total_games,
             "total_train_steps": self.total_train_steps,
+            "source_board_mode": self.config.board_mode,
             "model_config": self.model.get_config(),
             "model_state_dict": self.model.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -306,7 +447,7 @@ class Trainer:
         torch.save(payload, tmp_latest)
         os.replace(tmp_latest, latest_path)
 
-        # Lagre kompakt replay buffer (~10–15 MB ved 80k stillinger)
+        # Lagre kompakt replay buffer
         self.buffer.save(buffer_path)
 
         # Lagre lesbar JSON-historikk
@@ -322,6 +463,7 @@ class Trainer:
             snap_payload = {
                 "iteration": self.iteration,
                 "total_games": self.total_games,
+                "source_board_mode": self.config.board_mode,
                 "model_config": self.model.get_config(),
                 "model_state_dict": self.model.state_dict(),
             }
@@ -336,21 +478,25 @@ class Trainer:
         iter_t0 = time.perf_counter()
         self.iteration += 1
 
-        # 1. Parallelt selvspill på GPU
+        # 1. Parallelt selvspill på GPU (1 eller flere CPU-arbeidere)
         sp_cfg = SelfPlayConfig(
+            board_mode=self.config.board_mode,
             num_games=self.config.games_per_iteration,
             parallel_games=self.config.parallel_games,
+            num_workers=self.config.num_workers,
             temp_threshold_ply=self.config.temp_threshold_ply,
             max_plies=self.config.max_plies,
             max_halfmove_clock=self.config.max_halfmove_clock,
         )
-        # Bruk FP16 i selvspill når vi kjører store parallelle batcher (>= 64)
+        # På 8x8 lønner FP16 seg allerede fra batch >= 32 (på 5x5 fra >= 64)
+        amp_batch_threshold = 32 if self.board_size == 8 else 64
+        per_worker_batch = max(1, self.config.parallel_games // max(1, self.config.num_workers))
         mcts_cfg = MCTSConfig(
             num_simulations=self.config.num_simulations,
             c_puct=self.config.c_puct,
             dirichlet_alpha=self.config.dirichlet_alpha,
             dirichlet_epsilon=self.config.dirichlet_epsilon,
-            use_amp=(self.config.use_amp and self.config.parallel_games >= 64),
+            use_amp=(self.config.use_amp and per_worker_batch >= amp_batch_threshold),
         )
         samples, sp_stats = play_selfplay_games(
             model=self.model,
@@ -362,7 +508,6 @@ class Trainer:
         self.total_games += sp_stats.num_games
 
         # 2. Tren nettverket på tilfeldige batcher fra ReplayBuffer
-        #    Skaler antall steg skånsomt helt i starten for å unngå overtilpasning på få partier
         max_healthy_steps = max(40, (len(self.buffer) // max(1, self.config.batch_size)) * 4)
         num_steps = min(self.config.train_steps_per_iteration, max_healthy_steps)
         train_metrics = self.train_on_buffer(num_steps)
@@ -379,6 +524,7 @@ class Trainer:
         total_elapsed = time.perf_counter() - iter_t0
         record: Dict[str, Any] = {
             "iteration": self.iteration,
+            "board_mode": self.config.board_mode,
             "total_games": self.total_games,
             "buffer_size": len(self.buffer),
             "selfplay": {
@@ -407,7 +553,7 @@ class Trainer:
 
         # Ryddig loggutskrift
         print(
-            f"Iter {self.iteration:3d} | "
+            f"[{self.config.board_mode}] Iter {self.iteration:3d} | "
             f"Selvspill: {sp_stats.num_games} partier ({sp_stats.white_wins}H/{sp_stats.black_wins}S/{sp_stats.draws}R, "
             f"matt={sp_stats.checkmate_rate * 100:4.1f}%, snitt={sp_stats.avg_ply:4.1f} ply, {sp_stats.elapsed_sec:5.1f}s) | "
             f"Loss: tot={train_metrics['total_loss']:.3f} "

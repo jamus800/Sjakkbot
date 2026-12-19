@@ -1,28 +1,28 @@
-"""Parallell selvspill-motor (self-play) som genererer treningsdata til AlphaZero.
+"""Parallell selvspill-motor (self-play) for både 5x5 og full 8x8-sjakk (1 eller flere CPU-kjerner).
 
 Hvordan selvspill skaper treningsdata uten menneskelig fasit:
-1. Vi spiller mange (f.eks. 128) partier samtidig i parallell med `MCTS.search_batch`,
-   slik at Tesla T4 GPU får store, effektive batcher hvert eneste trekk.
-2. Underveis i hvert parti lagrer vi `(stilling, MCTS-besøksfordeling π, hvem sin tur)`.
+1. Vi spiller mange (f.eks. 64–256) partier samtidig i parallell med `MCTS.search_batch`,
+   slik at GPU-en får store, effektive batcher hvert eneste trekk.
+2. Ved `num_workers > 1` (f.eks. 4–6 på Google Colab L4 med 12 vCPU-kjerner) starter vi
+   uavhengige `spawn`-prosesser der hver CPU-kjerne driver sin egen parallelle MCTS-pool
+   rett mot samme GPU (modellen tar bare ~10 MB VRAM!). Det fjerner Python-CPU-flaskehalsen.
+3. Underveis lagrer vi `(stilling, MCTS-besøksfordeling π, hvem sin tur)`.
    - I åpningen (`ply < temp_threshold_ply`) velger vi trekk med temperatur `1.0`
-     pluss Dirichlet-støy i roten for å utforske mange ulike åpninger.
-   - Senere i partiet bruker vi temperatur `0.0` (alltid sterkeste trekk) slik at
-     boten konverterer fordeler til ekte sjakkmatt!
-3. Så snart et parti er ferdig, fyller vi inn det faktiske utfallet `z` på hvert
-   trekk sett fra spilleren som var i trekket akkurat da:
-   - `z = +1.0` hvis spilleren i trekket endte opp med å vinne partiet
-   - `z = -1.0` hvis spilleren i trekket endte opp med å tape partiet
-   - `z =  0.0` ved remis
+     pluss Dirichlet-støy i roten for varierte åpninger.
+   - Senere i partiet bruker vi temperatur `0.0` for å konvertere fordeler til sjakkmatt!
+4. Når et parti er ferdig, fyller vi inn faktisk utfall `z ∈ {-1, 0, +1}` for hvert trekk.
 """
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
+import torch
 
 from sjakkbot.encoding import encode_state
 from sjakkbot.game import BLACK, WHITE, GardnerState
@@ -33,14 +33,16 @@ from sjakkbot.replay_buffer import TrainingSample
 
 @dataclass
 class SelfPlayConfig:
-    """Innstillinger for generering av selvspill-partier."""
+    """Innstillinger for generering av selvspill-partier (5x5 og 8x8)."""
 
+    board_mode: str = "5x5"        # "5x5" eller "8x8"
     num_games: int = 128
     parallel_games: int = 128
-    temp_threshold_ply: int = 12   # 6 hele trekk med variasjon, deretter grådig spill
+    num_workers: int = 1           # >1 bruker flere CPU-kjerner parallelt mot GPU (supert på L4!)
+    temp_threshold_ply: int = 12   # 5x5: ~12 (6 trekk), 8x8: ~24 (12 trekk)
     temperature: float = 1.0
-    max_plies: int = 150
-    max_halfmove_clock: int = 50
+    max_plies: int = 150           # 5x5: 150, 8x8: 200
+    max_halfmove_clock: int = 50   # 5x5: 50, 8x8: 100
 
 
 @dataclass
@@ -66,18 +68,46 @@ class SelfPlayStats:
 
 @dataclass
 class _ActiveGame:
-    state: GardnerState
+    state: Any
     history: List[Tuple[np.ndarray, np.ndarray, int]] = field(default_factory=list)
+
+
+def make_initial_state_fn(
+    board_mode: str,
+    max_plies: int,
+    max_halfmove_clock: int,
+) -> Callable[[], Any]:
+    """Lager en startstillings-fabrikk for enten '5x5' eller '8x8'."""
+    mode = board_mode.strip().lower()
+    if mode == "5x5":
+        return lambda: GardnerState.initial(
+            max_plies=max_plies,
+            max_halfmove_clock=max_halfmove_clock,
+        )
+    if mode == "8x8":
+        from sjakkbot.chess8x8 import Chess8x8State
+
+        return lambda: Chess8x8State.initial(
+            max_plies=max_plies,
+            max_halfmove_clock=max_halfmove_clock,
+        )
+    raise ValueError(f"Ugyldig board_mode={board_mode!r}. Velg '5x5' eller '8x8'.")
 
 
 def play_selfplay_games_with_mcts(
     mcts: MCTS,
     config: Optional[SelfPlayConfig] = None,
     rng: Optional[np.random.Generator] = None,
+    initial_state_fn: Optional[Callable[[], Any]] = None,
 ) -> Tuple[List[TrainingSample], SelfPlayStats]:
     """Spiller `config.num_games` partier parallelt med en ferdig konfigurert `MCTS`."""
     cfg = config if config is not None else SelfPlayConfig()
     gen = rng if rng is not None else np.random.default_rng()
+    state_factory = (
+        initial_state_fn
+        if initial_state_fn is not None
+        else make_initial_state_fn(cfg.board_mode, cfg.max_plies, cfg.max_halfmove_clock)
+    )
 
     if cfg.num_games <= 0:
         empty_stats = SelfPlayStats(
@@ -99,15 +129,7 @@ def play_selfplay_games_with_mcts(
 
     # Start en aktiv pool av parallelle partier; etterfyll straks et parti avsluttes
     initial_slots = min(cfg.num_games, max(1, cfg.parallel_games))
-    active_games: List[_ActiveGame] = [
-        _ActiveGame(
-            state=GardnerState.initial(
-                max_plies=cfg.max_plies,
-                max_halfmove_clock=cfg.max_halfmove_clock,
-            )
-        )
-        for _ in range(initial_slots)
-    ]
+    active_games: List[_ActiveGame] = [_ActiveGame(state=state_factory()) for _ in range(initial_slots)]
     games_started = len(active_games)
 
     samples: List[TrainingSample] = []
@@ -165,14 +187,7 @@ def play_selfplay_games_with_mcts(
 
                 # Hold GPU-batchen full ved å starte et nytt parti i den ledige plassen
                 if games_started < cfg.num_games:
-                    next_active.append(
-                        _ActiveGame(
-                            state=GardnerState.initial(
-                                max_plies=cfg.max_plies,
-                                max_halfmove_clock=cfg.max_halfmove_clock,
-                            )
-                        )
-                    )
+                    next_active.append(_ActiveGame(state=state_factory()))
                     games_started += 1
             else:
                 next_active.append(game)
@@ -196,13 +211,202 @@ def play_selfplay_games_with_mcts(
     return samples, stats
 
 
+def _pack_samples_sparse(samples: List[TrainingSample]) -> Dict[str, Any]:
+    """Pakker treningseksempler kompakt (float16 + sparsom policy) for rask IPC mellom arbeidere."""
+    n = len(samples)
+    if n == 0:
+        return {"empty": True}
+
+    action_size = int(samples[0].policy.shape[0])
+    states = np.stack([s.state_tensor.astype(np.float16, copy=False) for s in samples], axis=0)
+    values = np.array([s.value for s in samples], dtype=np.float32)
+
+    offsets = np.zeros(n + 1, dtype=np.int64)
+    idx_chunks: List[np.ndarray] = []
+    prob_chunks: List[np.ndarray] = []
+    cursor = 0
+    for i, s in enumerate(samples):
+        nz = np.flatnonzero(s.policy > 0.0).astype(np.int32)
+        if len(nz) > 0:
+            idx_chunks.append(nz)
+            prob_chunks.append(s.policy[nz].astype(np.float32, copy=False))
+            cursor += len(nz)
+        offsets[i + 1] = cursor
+
+    return {
+        "empty": False,
+        "action_size": action_size,
+        "states": states,
+        "values": values,
+        "flat_indices": np.concatenate(idx_chunks) if idx_chunks else np.zeros(0, dtype=np.int32),
+        "flat_probs": np.concatenate(prob_chunks) if prob_chunks else np.zeros(0, dtype=np.float32),
+        "offsets": offsets,
+    }
+
+
+def _unpack_samples_sparse(packed: Dict[str, Any]) -> List[TrainingSample]:
+    """Pakker ut kompakte IPC-eksempler tilbake til vanlige `TrainingSample`-objekter."""
+    if packed.get("empty", True):
+        return []
+
+    states = packed["states"]
+    values = packed["values"]
+    flat_indices = packed["flat_indices"]
+    flat_probs = packed["flat_probs"]
+    offsets = packed["offsets"]
+    action_size = int(packed["action_size"])
+
+    out: List[TrainingSample] = []
+    for i in range(len(values)):
+        pol = np.zeros(action_size, dtype=np.float32)
+        s0 = int(offsets[i])
+        s1 = int(offsets[i + 1])
+        if s1 > s0:
+            pol[flat_indices[s0:s1]] = flat_probs[s0:s1]
+        out.append(
+            TrainingSample(
+                state_tensor=states[i].astype(np.float32),
+                policy=pol,
+                value=float(values[i]),
+            )
+        )
+    return out
+
+
+def _selfplay_worker(args: Dict[str, Any]) -> Tuple[Dict[str, Any], SelfPlayStats]:
+    """Toppnivå arbeiderfunksjon for `spawn`-multiprocessing (1 CPU-kjerne + delt GPU)."""
+    # Unngå at PyTorch starter mange CPU-tråder i hver arbeiderprosess
+    torch.set_num_threads(1)
+
+    device = torch.device(args["device_str"])
+    model = AlphaZeroNet(**args["model_config"]).to(device)
+    state_dict = {k: torch.from_numpy(v) for k, v in args["state_dict_np"].items()}
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    worker_rng = np.random.default_rng(int(args["seed"]))
+    mcts = MCTS.from_model(model, config=args["mcts_config"], rng=worker_rng)
+    samples, stats = play_selfplay_games_with_mcts(
+        mcts=mcts,
+        config=args["selfplay_config"],
+        rng=worker_rng,
+    )
+    return _pack_samples_sparse(samples), stats
+
+
+def _play_selfplay_multiprocess(
+    model: AlphaZeroNet,
+    mcts_config: MCTSConfig,
+    selfplay_config: SelfPlayConfig,
+    rng: np.random.Generator,
+) -> Tuple[List[TrainingSample], SelfPlayStats]:
+    """Kjører selvspill fordelt på flere `spawn`-prosesser som deler samme GPU."""
+    t0 = time.perf_counter()
+    num_workers = min(selfplay_config.num_workers, selfplay_config.num_games)
+
+    # Eksporter vekter som rene NumPy-arrayer (~10 MB) for å unngå PyTorch /dev/shm FD-grenser
+    state_dict_np = {
+        k: v.detach().cpu().numpy() for k, v in model.state_dict().items()
+    }
+    model_config = model.get_config()
+    device_str = str(next(model.parameters()).device)
+
+    base_games, remainder = divmod(selfplay_config.num_games, num_workers)
+    per_worker_parallel = max(1, (selfplay_config.parallel_games + num_workers - 1) // num_workers)
+    worker_seeds = rng.integers(0, 2**31 - 1, size=num_workers)
+
+    tasks: List[Dict[str, Any]] = []
+    for w_idx in range(num_workers):
+        w_games = base_games + (1 if w_idx < remainder else 0)
+        w_sp_cfg = SelfPlayConfig(
+            board_mode=selfplay_config.board_mode,
+            num_games=w_games,
+            parallel_games=min(w_games, per_worker_parallel),
+            num_workers=1,
+            temp_threshold_ply=selfplay_config.temp_threshold_ply,
+            temperature=selfplay_config.temperature,
+            max_plies=selfplay_config.max_plies,
+            max_halfmove_clock=selfplay_config.max_halfmove_clock,
+        )
+        tasks.append(
+            {
+                "device_str": device_str,
+                "model_config": model_config,
+                "state_dict_np": state_dict_np,
+                "mcts_config": mcts_config,
+                "selfplay_config": w_sp_cfg,
+                "seed": int(worker_seeds[w_idx]),
+            }
+        )
+
+    # Bruk alltid 'spawn' (trygt med CUDA på Linux/Colab og eneste støtte på Windows)
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=num_workers) as pool:
+        worker_outputs = pool.map(_selfplay_worker, tasks)
+
+    all_samples: List[TrainingSample] = []
+    total_games = 0
+    white_wins = 0
+    black_wins = 0
+    draws = 0
+    total_plies = 0.0
+    min_ply: Optional[int] = None
+    max_ply = 0
+    merged_reasons: Counter[str] = Counter()
+
+    for packed, st in worker_outputs:
+        all_samples.extend(_unpack_samples_sparse(packed))
+        total_games += st.num_games
+        white_wins += st.white_wins
+        black_wins += st.black_wins
+        draws += st.draws
+        total_plies += st.avg_ply * st.num_games
+        if st.num_games > 0:
+            min_ply = st.min_ply if min_ply is None else min(min_ply, st.min_ply)
+            max_ply = max(max_ply, st.max_ply)
+        merged_reasons.update(st.reasons)
+
+    elapsed = time.perf_counter() - t0
+    agg_stats = SelfPlayStats(
+        num_games=total_games,
+        num_samples=len(all_samples),
+        white_wins=white_wins,
+        black_wins=black_wins,
+        draws=draws,
+        avg_ply=total_plies / max(1, total_games),
+        min_ply=min_ply if min_ply is not None else 0,
+        max_ply=max_ply,
+        reasons=dict(merged_reasons),
+        elapsed_sec=elapsed,
+        moves_per_sec=len(all_samples) / max(elapsed, 1e-6),
+    )
+    return all_samples, agg_stats
+
+
 def play_selfplay_games(
     model: AlphaZeroNet,
     mcts_config: Optional[MCTSConfig] = None,
     selfplay_config: Optional[SelfPlayConfig] = None,
     rng: Optional[np.random.Generator] = None,
+    initial_state_fn: Optional[Callable[[], Any]] = None,
 ) -> Tuple[List[TrainingSample], SelfPlayStats]:
     """Spiller en hel runde parallelle selvspill-partier direkte med en `AlphaZeroNet`."""
     gen = rng if rng is not None else np.random.default_rng()
-    mcts = MCTS.from_model(model, config=mcts_config, rng=gen)
-    return play_selfplay_games_with_mcts(mcts=mcts, config=selfplay_config, rng=gen)
+    sp_cfg = selfplay_config if selfplay_config is not None else SelfPlayConfig()
+    m_cfg = mcts_config if mcts_config is not None else MCTSConfig()
+
+    if sp_cfg.num_workers > 1 and initial_state_fn is None and sp_cfg.num_games > 1:
+        return _play_selfplay_multiprocess(
+            model=model,
+            mcts_config=m_cfg,
+            selfplay_config=sp_cfg,
+            rng=gen,
+        )
+
+    mcts = MCTS.from_model(model, config=m_cfg, rng=gen)
+    return play_selfplay_games_with_mcts(
+        mcts=mcts,
+        config=sp_cfg,
+        rng=gen,
+        initial_state_fn=initial_state_fn,
+    )

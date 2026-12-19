@@ -315,11 +315,18 @@ class Chess8x8State:
 
         # Kanal 0..5: Mine brikker (P, N, B, R, Q, K)
         # Kanal 6..11: Motstanderens brikker (p, n, b, r, q, k)
-        for sq, piece in self.board.piece_map().items():
-            c_sq = chess.square_mirror(sq) if flip else sq
-            row, col = divmod(c_sq, BOARD_SIZE_8X8)
-            base = 0 if piece.color == my_color else 6
-            planes[base + (piece.piece_type - 1), row, col] = 1.0
+        # Bitboard-skanning unngår å allokere 32 chess.Piece-objekter per MCTS-bladnode!
+        b = self.board
+        piece_bbs = (b.pawns, b.knights, b.bishops, b.rooks, b.queens, b.kings)
+        for base, color_bb in ((0, b.occupied_co[my_color]), (6, b.occupied_co[opp_color])):
+            for p_idx, p_bb in enumerate(piece_bbs):
+                bb = color_bb & p_bb
+                while bb:
+                    lsb = bb & -bb
+                    sq = lsb.bit_length() - 1
+                    c_sq = (sq ^ 56) if flip else sq
+                    planes[base + p_idx, c_sq >> 3, c_sq & 7] = 1.0
+                    bb ^= lsb
 
         # Kanal 12: Repetisjon (>= 2 ganger)
         if self.position_counts.get(_position_key(self.board), 0) >= 2:

@@ -10,12 +10,14 @@ venv/
 .ipynb_checkpoints/
 
 # Modellvekter og store treningsdata (lagres på Google Drive, ikke GitHub)
+Backup/
 checkpoints/
 data/
 runs/
 *.pt
 *.pth
 *.npz
+!anchors/*.pt
 
 # OS / Editor
 .DS_Store
