@@ -1,0 +1,20 @@
+# Sjakkbot — AlphaZero fra bunnen av (5×5 → 8×8)
+
+Et læringsprosjekt for å bygge en egen AlphaZero-inspirert sjakk-AI som lærer utelukkende gjennom selvspill (self-play).
+
+Vi starter med **5×5-sjakk (Gardner's Minichess)** for å raskt se at verdifunksjonen, trekkvalget (policy) og MCTS faktisk lærer, før vi senere kan skalere opp til full 8×8-sjakk.
+
+## Læringsplan / Milepæler
+
+1. **Milepæl 1 — Oppsett & 5×5-sjakkmotor:** GitHub + Colab GPU-flyt og fullstendige regler for 5×5-sjakk (`sjakkbot/game.py`).
+2. **Milepæl 2 — Nevralt nettverk (PyTorch):** Oversette sjakkbrettet til tall (tensorer) og bygge et ResNet med *policy-hode* og *value-hode*.
+3. **Milepæl 3 — MCTS (Monte Carlo Tree Search):** «Tenkemotoren» som kombinerer søketreet med nettverket.
+4. **Milepæl 4 — Selvspill & trening på Colab GPU:** Treningsløkke, replay buffer, lagring til Google Drive og evaluering mot tidligere versjoner.
+5. **Milepæl 5 — Spill mot din egen bot & videre skalering:** Interaktiv spilling og eventuell oppskalering til 8×8-sjakk.
+
+## Prosjektstruktur
+
+- `sjakkbot/` — All Python-kode for spillet og AI-en.
+  - `game.py` — 5×5 Gardner-sjakk med lovlige trekk, kanonisk perspektiv og action-encoding.
+- `tests/` — Automatiske tester for å sikre at spillreglene og AI-modulene er uten bugs.
+- `notebooks/` — Tynne Jupyter/Colab-notebooks for å kjøre tester og trening på Colab GPU.

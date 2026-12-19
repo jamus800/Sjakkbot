@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Jupyter / Notebook checkpoints
+.ipynb_checkpoints/
+
+# Modellvekter og store treningsdata (lagres på Google Drive, ikke GitHub)
+checkpoints/
+data/
+runs/
+*.pt
+*.pth
+*.npz
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
