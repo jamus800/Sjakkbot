@@ -1,12 +1,14 @@
-"""Interaktivt dra-og-slipp + klikk-sjakkbrett for Colab i VS Code (5×5 og 8×8).
+"""Klikkbart grafisk sjakkbrett (100 % standard `ipywidgets`) for Colab i VS Code.
 
-Bruker `anywidget` (fungerer rett i VS Code Jupyter + Google Colab) med egne
-Pointer Events slik at du både kan:
-- **Dra og slippe** brikker med musa/touchpad, OG
-- **Klikke** brikke → se grønne markeringer på alle lovlige trekk → klikke målruten!
+Bruker utelukkende standard innebygde `ipywidgets`-komponenter (`Button`, `GridBox`,
+`HBox`, `VBox`, `HTML`) — ingen `anywidget` eller tredjeparts-JS — slik at det
+rendres pålitelig i både VS Code + Google Colab og vanlig nettleser-Colab.
 
-Inneholder også live evalueringsbar, botens topp 3 vurderinger, og knapper for
-Tips, Angre, Bytt side og Nytt parti — ingen tekstskriving nødvendig.
+Slik spiller du (helt uten tekstskriving):
+- Klikk én av dine brikker -> ruten blir gul, og alle lovlige trekk lyser opp
+  (`•` på tomme ruter, oransje markering på slag).
+- Klikk målruten -> trekket utføres og boten svarer rett fra GPU!
+- Bruk knappene **Tips**, **Angre**, **Bytt side** og **Nytt parti**.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from sjakkbot.game import (
     KING,
     KNIGHT,
     PAWN,
-    PIECE_TO_CHAR,
+    PIECE_TO_UNICODE,
     QUEEN,
     ROOK,
     WHITE,
@@ -45,515 +47,44 @@ _FILLED_GLYPHS = {
     KING: "♚",
 }
 
-# 100 % selvforsynt frontend (HTML/CSS/JS) uten eksterne CDN-avhengigheter
-_CHESS_WIDGET_ESM = r"""
-const GLYPHS = {
-  P: "♟", N: "♞", B: "♝", R: "♜", Q: "♛", K: "♚",
-  p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚",
-};
-
-function isWhitePiece(sym) {
-  return sym && sym === sym.toUpperCase();
+_CHAR_TO_UNICODE: Dict[str, str] = {
+    "P": "♙",
+    "N": "♘",
+    "B": "♗",
+    "R": "♖",
+    "Q": "♕",
+    "K": "♔",
+    "p": "♟",
+    "n": "♞",
+    "b": "♝",
+    "r": "♜",
+    "q": "♛",
+    "k": "♚",
+    "": "",
 }
 
-export function render({ model, el }) {
-  el.innerHTML = "";
-  const root = document.createElement("div");
-  root.className = "sb-wrap";
-  el.appendChild(root);
 
-  const style = document.createElement("style");
-  style.textContent = `
-    .sb-wrap {
-      display: flex;
-      gap: 18px;
-      align-items: flex-start;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      color: #e6e6e6;
-      user-select: none;
-      -webkit-user-select: none;
-      padding: 6px 0;
-    }
-    .sb-board-outer {
-      position: relative;
-      display: inline-block;
-      border-radius: 6px;
-      overflow: hidden;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-      border: 2px solid #3a3a3a;
-      touch-action: none;
-    }
-    .sb-board {
-      display: grid;
-      position: relative;
-    }
-    .sb-sq {
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-sizing: border-box;
-      cursor: default;
-    }
-    .sb-sq.light { background: #eeeed2; }
-    .sb-sq.dark  { background: #769656; }
-    .sb-sq.last-light { background: #f6f669; }
-    .sb-sq.last-dark  { background: #baca2b; }
-    .sb-sq.selected   { background: #f7e652 !important; }
-    .sb-sq.hint       { box-shadow: inset 0 0 0 4px #38bdf8; }
-    .sb-sq.in-check   { background: radial-gradient(circle, #ff6b6b 0%, #c92a2a 85%) !important; }
-    .sb-sq.movable    { cursor: grab; }
-    .sb-sq.target     { cursor: pointer; }
-    .sb-sq.drop-hover { box-shadow: inset 0 0 0 4px rgba(255, 255, 255, 0.85); }
-
-    .sb-piece {
-      line-height: 1;
-      pointer-events: none;
-      transition: opacity 0.08s;
-    }
-    .sb-piece.white {
-      color: #ffffff;
-      -webkit-text-stroke: 1.5px #181818;
-      text-shadow: 0 1px 2px rgba(0,0,0,0.45);
-    }
-    .sb-piece.black {
-      color: #161616;
-      text-shadow: 0 1px 1px rgba(255,255,255,0.2);
-    }
-    .sb-piece.dragging-origin { opacity: 0.25; }
-
-    .sb-dot {
-      width: 28%;
-      height: 28%;
-      border-radius: 50%;
-      background: rgba(20, 20, 20, 0.26);
-      pointer-events: none;
-    }
-    .sb-ring {
-      position: absolute;
-      inset: 5%;
-      border-radius: 50%;
-      border: 4px solid rgba(20, 20, 20, 0.30);
-      box-sizing: border-box;
-      pointer-events: none;
-    }
-    .sb-coord-rank {
-      position: absolute;
-      top: 2px;
-      left: 3px;
-      font-size: 10px;
-      font-weight: 700;
-      pointer-events: none;
-      opacity: 0.8;
-    }
-    .sb-coord-file {
-      position: absolute;
-      bottom: 1px;
-      right: 3px;
-      font-size: 10px;
-      font-weight: 700;
-      pointer-events: none;
-      opacity: 0.8;
-    }
-    .sb-sq.light .sb-coord-rank, .sb-sq.light .sb-coord-file,
-    .sb-sq.last-light .sb-coord-rank, .sb-sq.last-light .sb-coord-file { color: #5b7440; }
-    .sb-sq.dark .sb-coord-rank, .sb-sq.dark .sb-coord-file,
-    .sb-sq.last-dark .sb-coord-rank, .sb-sq.last-dark .sb-coord-file { color: #eeeed2; }
-
-    .sb-ghost {
-      position: fixed;
-      pointer-events: none;
-      z-index: 99999;
-      transform: translate(-50%, -50%) scale(1.12);
-      line-height: 1;
-      filter: drop-shadow(0 6px 8px rgba(0,0,0,0.45));
-    }
-
-    .sb-panel {
-      min-width: 255px;
-      max-width: 320px;
-      padding: 12px 14px;
-      background: #1e1e1e;
-      border: 1px solid #3c3c3c;
-      border-radius: 8px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .sb-status {
-      font-size: 14px;
-      font-weight: 600;
-      color: #ffd166;
-      min-height: 20px;
-    }
-    .sb-eval-label {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      margin-bottom: 4px;
-      color: #cccccc;
-    }
-    .sb-eval-bar {
-      width: 100%;
-      height: 14px;
-      background: #2b2b2b;
-      border: 1px solid #555;
-      border-radius: 7px;
-      overflow: hidden;
-    }
-    .sb-eval-fill {
-      height: 100%;
-      background: #f0f0f0;
-      transition: width 0.25s ease;
-    }
-    .sb-btns {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 6px;
-    }
-    .sb-btn {
-      background: #2d2d30;
-      color: #e6e6e6;
-      border: 1px solid #4a4a4f;
-      border-radius: 5px;
-      padding: 6px 8px;
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .sb-btn:hover:not(:disabled) { background: #3e3e44; }
-    .sb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-    .sb-thoughts {
-      font-size: 12px;
-      color: #d4d4d4;
-    }
-    .sb-thoughts ul {
-      margin: 4px 0 0 16px;
-      padding: 0;
-    }
-    .sb-moves {
-      font-size: 12px;
-      color: #aaaaaa;
-      max-height: 100px;
-      overflow-y: auto;
-      line-height: 1.5;
-      background: #161616;
-      border-radius: 5px;
-      padding: 6px 8px;
-      border: 1px solid #2e2e2e;
-    }
-  `;
-  root.appendChild(style);
-
-  const boardOuter = document.createElement("div");
-  boardOuter.className = "sb-board-outer";
-  const boardEl = document.createElement("div");
-  boardEl.className = "sb-board";
-  boardOuter.appendChild(boardEl);
-  root.appendChild(boardOuter);
-
-  const panel = document.createElement("div");
-  panel.className = "sb-panel";
-  root.appendChild(panel);
-
-  let selectedSq = null;
-  let dragState = null; // { fromSq, startX, startY, moved, ghostEl, hoverSq }
-  let localOverridePieces = null; // Optimistisk flytting ved slipp for 0ms-følelse
-
-  function sqFromCoords(clientX, clientY) {
-    const rect = boardEl.getBoundingClientRect();
-    const n = model.get("board_size");
-    const flipped = model.get("flipped");
-    const relX = clientX - rect.left;
-    const relY = clientY - rect.top;
-    if (relX < 0 || relY < 0 || relX >= rect.width || relY >= rect.height) return -1;
-    const dc = Math.floor((relX / rect.width) * n);
-    const dr = Math.floor((relY / rect.height) * n);
-    const row = flipped ? dr : (n - 1 - dr);
-    const col = flipped ? (n - 1 - dc) : dc;
-    return row * n + col;
-  }
-
-  function submitMove(fromSq, toSq) {
-    // Optimistisk lokal oppdatering slik at brikken flyttes umiddelbart mens boten tenker
-    const pieces = [...model.get("pieces")];
-    pieces[toSq] = pieces[fromSq];
-    pieces[fromSq] = "";
-    localOverridePieces = pieces;
-    selectedSq = null;
-    draw();
-    model.send({ type: "move", from: fromSq, to: toSq });
-  }
-
-  function cleanupDrag() {
-    if (dragState && dragState.ghostEl) {
-      dragState.ghostEl.remove();
-    }
-    dragState = null;
-    window.removeEventListener("pointermove", onPointerMove);
-    window.removeEventListener("pointerup", onPointerUp);
-    window.removeEventListener("pointercancel", onPointerUp);
-  }
-
-  function onPointerMove(e) {
-    if (!dragState) return;
-    const dx = e.clientX - dragState.startX;
-    const dy = e.clientY - dragState.startY;
-    if (!dragState.moved && Math.hypot(dx, dy) > 4) {
-      dragState.moved = true;
-      const pieces = localOverridePieces || model.get("pieces");
-      const sym = pieces[dragState.fromSq];
-      const n = model.get("board_size");
-      const sqPx = n === 5 ? 70 : 54;
-      const ghost = document.createElement("div");
-      ghost.className = "sb-ghost sb-piece " + (isWhitePiece(sym) ? "white" : "black");
-      ghost.style.fontSize = Math.round(sqPx * 0.78) + "px";
-      ghost.textContent = GLYPHS[sym] || "";
-      document.body.appendChild(ghost);
-      dragState.ghostEl = ghost;
-      draw();
-    }
-    if (dragState.moved && dragState.ghostEl) {
-      dragState.ghostEl.style.left = e.clientX + "px";
-      dragState.ghostEl.style.top = e.clientY + "px";
-      const hSq = sqFromCoords(e.clientX, e.clientY);
-      if (hSq !== dragState.hoverSq) {
-        dragState.hoverSq = hSq;
-        draw();
-      }
-    }
-  }
-
-  function onPointerUp(e) {
-    if (!dragState) return;
-    const { fromSq, moved } = dragState;
-    const legal = model.get("legal_moves") || {};
-    const targets = legal[String(fromSq)] || [];
-    const dropSq = sqFromCoords(e.clientX, e.clientY);
-    cleanupDrag();
-
-    if (moved) {
-      if (targets.includes(dropSq)) {
-        submitMove(fromSq, dropSq);
-      } else {
-        draw();
-      }
-    } else {
-      // Rent klikk: hold brikken valgt slik at spilleren kan klikke en grønn målrute
-      draw();
-    }
-  }
-
-  function onSquarePointerDown(sq, e) {
-    if (e.button !== 0 || model.get("thinking")) return;
-    const legal = model.get("legal_moves") || {};
-
-    // Hvis vi allerede har valgt en brikke og klikker en lovlig målrute -> utfør trekk!
-    if (selectedSq !== null) {
-      const selTargets = legal[String(selectedSq)] || [];
-      if (selTargets.includes(sq)) {
-        e.preventDefault();
-        submitMove(selectedSq, sq);
-        return;
-      }
-    }
-
-    // Ellers: hvis ruten har en av spillerens brikker med lovlige trekk -> velg & start dra
-    const targets = legal[String(sq)];
-    if (targets && targets.length > 0) {
-      e.preventDefault();
-      selectedSq = sq;
-      dragState = {
-        fromSq: sq,
-        startX: e.clientX,
-        startY: e.clientY,
-        moved: false,
-        ghostEl: null,
-        hoverSq: -1,
-      };
-      window.addEventListener("pointermove", onPointerMove);
-      window.addEventListener("pointerup", onPointerUp);
-      window.addEventListener("pointercancel", onPointerUp);
-      draw();
-    } else {
-      selectedSq = null;
-      draw();
-    }
-  }
-
-  function draw() {
-    const n = model.get("board_size");
-    const flipped = model.get("flipped");
-    const pieces = localOverridePieces || model.get("pieces") || [];
-    const legal = model.get("legal_moves") || {};
-    const lastMove = model.get("last_move") || [];
-    const hintMove = model.get("hint_move") || [];
-    const checkSq = model.get("check_sq");
-    const thinking = model.get("thinking");
-
-    const sqPx = n === 5 ? 70 : 54;
-    const fontSize = Math.round(sqPx * 0.76);
-    boardEl.style.gridTemplateColumns = `repeat(${n}, ${sqPx}px)`;
-    boardEl.style.gridTemplateRows = `repeat(${n}, ${sqPx}px)`;
-    boardEl.innerHTML = "";
-
-    const activeTargets = selectedSq !== null ? (legal[String(selectedSq)] || []) : [];
-
-    for (let dr = 0; dr < n; dr++) {
-      const row = flipped ? dr : (n - 1 - dr);
-      for (let dc = 0; dc < n; dc++) {
-        const col = flipped ? (n - 1 - dc) : dc;
-        const sq = row * n + col;
-        const isLight = (row + col) % 2 === 1;
-        const sym = pieces[sq] || "";
-        const isLast = lastMove.includes(sq);
-        const isHint = hintMove.includes(sq);
-        const isSelected = selectedSq === sq;
-        const isTarget = activeTargets.includes(sq);
-        const isMovable = !thinking && Boolean(legal[String(sq)] && legal[String(sq)].length > 0);
-
-        const sqEl = document.createElement("div");
-        const classes = ["sb-sq"];
-        if (isLast) classes.push(isLight ? "last-light" : "last-dark");
-        else classes.push(isLight ? "light" : "dark");
-        if (isSelected) classes.push("selected");
-        if (isHint) classes.push("hint");
-        if (sq === checkSq) classes.push("in-check");
-        if (isMovable) classes.push("movable");
-        if (isTarget) classes.push("target");
-        if (dragState && dragState.moved && dragState.hoverSq === sq && isTarget) {
-          classes.push("drop-hover");
-        }
-        sqEl.className = classes.join(" ");
-
-        // Koordinater på venstre og nederste kant
-        if (dc === 0) {
-          const rLbl = document.createElement("span");
-          rLbl.className = "sb-coord-rank";
-          rLbl.textContent = String(row + 1);
-          sqEl.appendChild(rLbl);
-        }
-        if (dr === n - 1) {
-          const fLbl = document.createElement("span");
-          fLbl.className = "sb-coord-file";
-          fLbl.textContent = String.fromCharCode(97 + col);
-          sqEl.appendChild(fLbl);
-        }
-
-        // Brikke
-        if (sym) {
-          const pEl = document.createElement("span");
-          const pClasses = ["sb-piece", isWhitePiece(sym) ? "white" : "black"];
-          if (dragState && dragState.moved && dragState.fromSq === sq) {
-            pClasses.push("dragging-origin");
-          }
-          pEl.className = pClasses.join(" ");
-          pEl.style.fontSize = fontSize + "px";
-          pEl.textContent = GLYPHS[sym] || "";
-          sqEl.appendChild(pEl);
-        }
-
-        // Lovlig målrute-indikator (prikk på tom rute, ring rundt fiendtlig brikke)
-        if (isTarget) {
-          const ind = document.createElement("div");
-          ind.className = sym ? "sb-ring" : "sb-dot";
-          sqEl.appendChild(ind);
-        }
-
-        sqEl.addEventListener("pointerdown", (e) => onSquarePointerDown(sq, e));
-        boardEl.appendChild(sqEl);
-      }
-    }
-
-    // Oppdater sidepanel
-    const hasEval = model.get("has_eval");
-    const wEval = model.get("white_eval");
-    const evalPct = hasEval ? Math.max(2, Math.min(98, (wEval + 1) * 50)) : 50;
-    const evalTxt = hasEval ? (wEval >= 0 ? "+" : "") + wEval.toFixed(2) : "—";
-    const topMoves = model.get("top_moves") || [];
-    const moveHist = model.get("move_history") || [];
-
-    const movePairs = [];
-    for (let i = 0; i < moveHist.length; i += 2) {
-      const no = Math.floor(i / 2) + 1;
-      const w = moveHist[i];
-      const b = moveHist[i + 1] || "";
-      movePairs.push(`${no}. ${w} ${b}`.trim());
-    }
-
-    const topHtml = topMoves.length
-      ? `<div class="sb-thoughts"><b>Botens topp 3 vurderinger:</b><ul>` +
-        topMoves.map((m) => `<li><code>${m.uci}</code> — ${m.visits} besøk (${m.pct}%)</li>`).join("") +
-        `</ul></div>`
-      : "";
-
-    panel.innerHTML = `
-      <div class="sb-status">${model.get("status_text")}</div>
-      <div>
-        <div class="sb-eval-label">
-          <span>Botens vurdering (Hvit)</span>
-          <b>${evalTxt}</b>
-        </div>
-        <div class="sb-eval-bar">
-          <div class="sb-eval-fill" style="width:${evalPct.toFixed(1)}%"></div>
-        </div>
-      </div>
-      <div class="sb-btns">
-        <button class="sb-btn" data-cmd="hint" ${thinking ? "disabled" : ""}>💡 Tips</button>
-        <button class="sb-btn" data-cmd="undo" ${thinking ? "disabled" : ""}>↩ Angre</button>
-        <button class="sb-btn" data-cmd="flip" ${thinking ? "disabled" : ""}>⇅ Bytt side</button>
-        <button class="sb-btn" data-cmd="reset" ${thinking ? "disabled" : ""}>↻ Nytt parti</button>
-      </div>
-      ${topHtml}
-      <div class="sb-moves"><b>Trekk:</b> ${movePairs.length ? movePairs.join(" &nbsp; ") : "(dra eller klikk en brikke for å starte!)"}</div>
-    `;
-
-    panel.querySelectorAll(".sb-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        selectedSq = null;
-        model.send({ type: btn.dataset.cmd });
-      });
-    });
-  }
-
-  model.on("change:pieces", () => {
-    localOverridePieces = null;
-    selectedSq = null;
-    draw();
-  });
-  for (const key of ["board_size", "flipped", "legal_moves", "last_move", "check_sq", "hint_move", "status_text", "thinking", "white_eval", "has_eval", "top_moves", "move_history"]) {
-    model.on("change:" + key, draw);
-  }
-
-  draw();
-  return () => cleanupDrag();
-}
-"""
-
-
-def _state_to_piece_list(state: Any) -> List[str]:
-    """Konverterer 5x5- eller 8x8-brettet til en flat liste med brikkebokstaver ('P', 'q', '')."""
+def _state_to_unicode_list(state: Any) -> List[str]:
+    """Konverterer 5x5- eller 8x8-brettet til en flat liste med Unicode-sjakksymboler."""
     if isinstance(state, GardnerState):
-        return ["" if p == EMPTY else PIECE_TO_CHAR[p] for p in state.board]
+        return ["" if p == EMPTY else PIECE_TO_UNICODE[p] for p in state.board]
     result: List[str] = []
     for sq in range(64):
         piece = state.board.piece_at(sq)
-        result.append(piece.symbol() if piece is not None else "")
+        result.append(_CHAR_TO_UNICODE[piece.symbol()] if piece is not None else "")
     return result
 
 
-def _state_legal_move_map(state: Any) -> Dict[str, List[int]]:
-    """Returnerer `{str(from_sq): [to_sq, ...]}` for alle lovlige trekk i stillingen."""
-    mapping: Dict[str, List[int]] = {}
+def _state_legal_move_map(state: Any) -> Dict[int, List[int]]:
+    """Returnerer `{from_sq: [to_sq, ...]}` for alle lovlige trekk i stillingen."""
+    mapping: Dict[int, List[int]] = {}
     if isinstance(state, GardnerState):
         for from_sq, to_sq in state.get_legal_moves():
-            key = str(from_sq)
-            mapping.setdefault(key, []).append(to_sq)
+            mapping.setdefault(from_sq, []).append(to_sq)
         return mapping
 
     for move in state.board.legal_moves:
-        key = str(move.from_square)
-        targets = mapping.setdefault(key, [])
+        targets = mapping.setdefault(move.from_square, [])
         if move.to_square not in targets:
             targets.append(move.to_square)
     return mapping
@@ -585,7 +116,7 @@ def _action_to_squares(state: Any, action: int) -> List[int]:
 
 
 def _squares_to_action(state: Any, from_sq: int, to_sq: int) -> Optional[int]:
-    """Konverterer `(from_sq, to_sq)` fra dra-og-slipp til lovlig kanonisk action (auto-dronning)."""
+    """Konverterer `(from_sq, to_sq)` til lovlig kanonisk action (auto-dronning ved forvandling)."""
     if isinstance(state, GardnerState):
         action = encode_move(from_sq, to_sq, state.turn)
         return action if action in state.get_legal_actions() else None
@@ -598,7 +129,6 @@ def _squares_to_action(state: Any, from_sq: int, to_sq: int) -> Optional[int]:
     ]
     if not matches:
         return None
-    # Ved bondeforvandling velger vi dronning automatisk for smidig dra-og-slipp
     chosen = next((m for m in matches if m.promotion == chess.QUEEN), matches[0])
     return state.uci_to_action(chosen.uci())
 
@@ -643,7 +173,7 @@ def render_5x5_svg(
     flipped: bool = False,
     size: int = 360,
 ) -> str:
-    """Lager en enkel SVG-visning av 5x5-brettet (nyttig for eksport/rapporter)."""
+    """Lager en enkel statisk SVG-visning av 5x5-brettet."""
     margin = 24
     board_px = size - margin
     sq_px = board_px / BOARD_SIZE
@@ -707,200 +237,399 @@ def render_state_svg(state: Any, last_move: Optional[Any] = None, human_color: i
     )
 
 
-def _format_top_moves(state: Any, res: MCTSResult, k: int = 3) -> List[Dict[str, Any]]:
+def _format_top_moves(state: Any, res: MCTSResult, k: int = 3) -> List[Tuple[str, int, int]]:
     total = max(1, sum(res.visit_counts.values()))
     ranked = sorted(res.visit_counts.items(), key=lambda kv: kv[1], reverse=True)[:k]
-    return [
-        {"uci": format_action(state, a), "visits": int(n), "pct": int(round(n / total * 100))}
-        for a, n in ranked
-    ]
+    return [(format_action(state, a), int(n), int(round(n / total * 100))) for a, n in ranked]
 
 
-def create_chess_widget(
-    model: AlphaZeroNet,
-    board_mode: str = "8x8",
-    human_side: str = "white",
-    num_simulations: int = 150,
-    c_puct: float = 1.5,
-) -> Any:
-    """Oppretter et dra-og-slipp + klikk-sjakkbrett (`anywidget`) koblet direkte til boten!"""
-    import anywidget
-    import traitlets
+class InteractiveChessBoard:
+    """Klikkbart sjakkbrett bygget med 100 % standard `ipywidgets` (virker i VS Code + Colab)."""
 
-    mode = board_mode.strip().lower()
-    if mode not in ("8x8", "5x5"):
-        raise ValueError(f"Ugyldig board_mode={board_mode!r}. Velg '8x8' eller '5x5'.")
+    def __init__(
+        self,
+        model: AlphaZeroNet,
+        board_mode: str = "8x8",
+        human_side: str = "white",
+        num_simulations: int = 150,
+        c_puct: float = 1.5,
+    ) -> None:
+        import ipywidgets as widgets
 
-    def _new_initial_state() -> Any:
-        if mode == "8x8":
+        self._widgets = widgets
+        self.mode = board_mode.strip().lower()
+        if self.mode not in ("8x8", "5x5"):
+            raise ValueError(f"Ugyldig board_mode={board_mode!r}. Velg '8x8' eller '5x5'.")
+
+        self.board_size = 8 if self.mode == "8x8" else 5
+        self.sq_px = 52 if self.board_size == 8 else 66
+        self.num_simulations = num_simulations
+        self.human_color = WHITE if human_side.strip().lower() in ("white", "hvit", "w") else BLACK
+
+        self.model = model
+        self.mcts = MCTS.from_model(
+            model,
+            config=MCTSConfig(num_simulations=num_simulations, c_puct=c_puct, use_amp=False),
+            rng=np.random.default_rng(),
+        )
+
+        self.state: Any = self._new_initial_state()
+        self.stack: List[Tuple[Any, List[int]]] = []
+        self.move_history: List[str] = []
+        self.last_move_squares: List[int] = []
+        self.hint_squares: List[int] = []
+        self.selected_sq: Optional[int] = None
+        self.thinking: bool = False
+        self.white_eval: Optional[float] = None
+        self.top_moves: List[Tuple[str, int, int]] = []
+        self.status_text: str = f"Din tur ({'Hvit' if self.human_color == WHITE else 'Sort'}) — klikk en brikke!"
+
+        self.widget = self._build_ui()
+        self._refresh_ui()
+        if self.state.turn != self.human_color:
+            self._play_bot_turn()
+
+    def _new_initial_state(self) -> Any:
+        if self.mode == "8x8":
             from sjakkbot.chess8x8 import Chess8x8State
 
             return Chess8x8State.initial()
         return GardnerState.initial()
 
-    class ChessBoardWidget(anywidget.AnyWidget):
-        _esm = _CHESS_WIDGET_ESM
+    def _build_ui(self) -> Any:
+        w = self._widgets
+        n = self.board_size
+        sq_px = self.sq_px
+        font_px = 32 if n == 5 else 28
 
-        board_size = traitlets.Int(8 if mode == "8x8" else 5).tag(sync=True)
-        flipped = traitlets.Bool(False).tag(sync=True)
-        pieces = traitlets.List([]).tag(sync=True)
-        legal_moves = traitlets.Dict({}).tag(sync=True)
-        last_move = traitlets.List([]).tag(sync=True)
-        check_sq = traitlets.Int(-1).tag(sync=True)
-        hint_move = traitlets.List([]).tag(sync=True)
-        status_text = traitlets.Unicode("").tag(sync=True)
-        thinking = traitlets.Bool(False).tag(sync=True)
-        white_eval = traitlets.Float(0.0).tag(sync=True)
-        has_eval = traitlets.Bool(False).tag(sync=True)
-        top_moves = traitlets.List([]).tag(sync=True)
-        move_history = traitlets.List([]).tag(sync=True)
+        # CSS for store, skarpe sjakkbrikker inne i standard ipywidgets-knapper
+        css = w.HTML(
+            f"""<style>
+            .sb-sq-btn {{
+                font-size: {font_px}px !important;
+                line-height: 1 !important;
+                color: #111111 !important;
+                padding: 0 !important;
+                margin: 0 !important;
+                border-radius: 0 !important;
+                border: 1px solid rgba(0, 0, 0, 0.10) !important;
+                box-shadow: none !important;
+            }}
+            .sb-sq-btn:hover {{
+                filter: brightness(1.06);
+            }}
+            </style>"""
+        )
 
-        def __init__(self) -> None:
-            super().__init__()
-            self._model = model
-            self._mcts = MCTS.from_model(
-                model,
-                config=MCTSConfig(num_simulations=num_simulations, c_puct=c_puct, use_amp=False),
-                rng=np.random.default_rng(),
+        # Lag n x n klikkbare rute-knapper i GridBox
+        self._grid_buttons: List[Any] = []
+        for idx in range(n * n):
+            btn = w.Button(
+                description="",
+                layout=w.Layout(width=f"{sq_px}px", height=f"{sq_px}px", margin="0px", padding="0px"),
             )
-            self._human_color = WHITE if human_side.strip().lower() in ("white", "hvit", "w") else BLACK
-            self._state: Any = _new_initial_state()
-            self._stack: List[Tuple[Any, List[int]]] = []
-            self._moves: List[str] = []
-            self._last_move_squares: List[int] = []
-            self.on_msg(self._handle_frontend_msg)
-            self._sync_ui(f"Din tur ({'Hvit' if self._human_color == WHITE else 'Sort'}) — dra eller klikk en brikke!")
-            if self._state.turn != self._human_color:
-                self._play_bot_turn()
+            btn.add_class("sb-sq-btn")
+            btn.on_click(self._make_square_handler(idx))
+            self._grid_buttons.append(btn)
 
-        def _sync_ui(self, status: Optional[str] = None) -> None:
-            self.flipped = self._human_color == BLACK
-            self.pieces = _state_to_piece_list(self._state)
-            self.last_move = list(self._last_move_squares)
-            self.check_sq = _state_check_square(self._state)
-            self.move_history = list(self._moves)
+        grid = w.GridBox(
+            children=self._grid_buttons,
+            layout=w.Layout(
+                grid_template_columns=f"repeat({n}, {sq_px}px)",
+                grid_template_rows=f"repeat({n}, {sq_px}px)",
+                grid_gap="0px",
+                border="2px solid #444",
+                width=f"{n * sq_px + 4}px",
+            ),
+        )
 
-            if self._state.is_terminal():
-                self.legal_moves = {}
-                winner = self._state.get_winner()
-                reason = self._state.get_termination_reason()
-                if winner == 0:
-                    self.status_text = f"Partiet endte REMIS ({reason})!"
-                elif winner == self._human_color:
-                    self.status_text = f"Gratulerer — DU VANT ({reason})!"
-                else:
-                    self.status_text = f"Boten vant ({reason})!"
-            else:
-                if self._state.turn == self._human_color and not self.thinking:
-                    self.legal_moves = _state_legal_move_map(self._state)
-                else:
-                    self.legal_moves = {}
-                if status is not None:
-                    self.status_text = status
+        self._rank_labels = w.HTML()
+        self._file_labels = w.HTML()
+        board_with_coords = w.VBox(
+            [
+                w.HBox([self._rank_labels, grid], layout=w.Layout(align_items="center")),
+                self._file_labels,
+            ],
+            layout=w.Layout(margin="0px 16px 0px 0px"),
+        )
 
-        def _play_bot_turn(self) -> None:
-            if self._state.is_terminal():
+        # Sidepanel med evalueringsbar, knapper og botens topp 3 vurderinger
+        self._info_html = w.HTML()
+        btn_layout = w.Layout(width="124px", height="32px")
+        self._btn_hint = w.Button(description="Tips", layout=btn_layout)
+        self._btn_undo = w.Button(description="Angre", layout=btn_layout)
+        self._btn_flip = w.Button(description="Bytt side", layout=btn_layout)
+        self._btn_reset = w.Button(description="Nytt parti", layout=btn_layout)
+
+        self._btn_hint.on_click(lambda _b: self.do_hint())
+        self._btn_undo.on_click(lambda _b: self.do_undo())
+        self._btn_flip.on_click(lambda _b: self.do_flip())
+        self._btn_reset.on_click(lambda _b: self.do_reset())
+
+        controls = w.VBox(
+            [
+                w.HBox([self._btn_hint, self._btn_undo]),
+                w.HBox([self._btn_flip, self._btn_reset]),
+            ],
+            layout=w.Layout(margin="6px 0px"),
+        )
+
+        self._moves_html = w.HTML()
+        side_panel = w.VBox(
+            [self._info_html, controls, self._moves_html],
+            layout=w.Layout(
+                width="285px",
+                padding="10px 12px",
+                border="1px solid #444",
+            ),
+        )
+
+        return w.VBox([css, w.HBox([board_with_coords, side_panel], layout=w.Layout(align_items="flex-start"))])
+
+    def _display_idx_to_sq(self, display_idx: int) -> int:
+        n = self.board_size
+        dr, dc = divmod(display_idx, n)
+        flipped = self.human_color == BLACK
+        row = dr if flipped else (n - 1 - dr)
+        col = (n - 1 - dc) if flipped else dc
+        return row * n + col
+
+    def _make_square_handler(self, display_idx: int) -> Any:
+        def _handler(_btn: Any) -> None:
+            self.click_square(self._display_idx_to_sq(display_idx))
+
+        return _handler
+
+    def click_square(self, sq: int) -> None:
+        """Håndterer klikk på rute `sq` (velger brikke, eller utfører trekk til lovlig målrute)."""
+        if self.thinking or self.state.is_terminal() or self.state.turn != self.human_color:
+            return
+
+        legal_map = _state_legal_move_map(self.state)
+
+        # 1. Hvis en brikke allerede er valgt og spilleren klikker en lovlig målrute -> utfør trekk!
+        if self.selected_sq is not None and sq in legal_map.get(self.selected_sq, []):
+            action = _squares_to_action(self.state, self.selected_sq, sq)
+            if action is not None:
+                uci = format_action(self.state, action)
+                move_squares = _action_to_squares(self.state, action)
+                self.stack.append((self.state, list(self.last_move_squares)))
+                self.state = self.state.step(action)
+                self.move_history.append(uci)
+                self.last_move_squares = move_squares
+                self.selected_sq = None
+                self.hint_squares = []
+                self.status_text = f"Du spilte {uci}"
+                self._refresh_ui()
+                if not self.state.is_terminal():
+                    self._play_bot_turn()
                 return
-            self.thinking = True
-            self.legal_moves = {}
-            self.hint_move = []
-            self.status_text = f"Boten tenker ({num_simulations} simuleringer)..."
 
-            res = self._mcts.search(self._state, add_noise=False)
-            action = res.select_action(temperature=0.0)
-            uci = format_action(self._state, action)
-            move_squares = _action_to_squares(self._state, action)
+        # 2. Klikk på samme valgte brikke -> fjern markering
+        if self.selected_sq == sq:
+            self.selected_sq = None
+            self._refresh_ui()
+            return
 
-            self.top_moves = _format_top_moves(self._state, res, k=3)
-            self.white_eval = float(res.root_value if self._state.turn == WHITE else -res.root_value)
-            self.has_eval = True
+        # 3. Klikk på en av dine egne brikker med lovlige trekk -> velg den!
+        if sq in legal_map and legal_map[sq]:
+            self.selected_sq = sq
+            self._refresh_ui()
+        else:
+            self.selected_sq = None
+            self._refresh_ui()
 
-            self._stack.append((self._state, list(self._last_move_squares)))
-            self._state = self._state.step(action)
-            self._moves.append(uci)
-            self._last_move_squares = move_squares
-            self.thinking = False
-            self._sync_ui(f"Boten spilte {uci} — din tur!")
+    def _play_bot_turn(self) -> None:
+        if self.state.is_terminal():
+            self._refresh_ui()
+            return
 
-        def _handle_frontend_msg(self, _widget: Any, content: Dict[str, Any], _buffers: Any) -> None:
-            msg_type = content.get("type")
+        self.thinking = True
+        self.selected_sq = None
+        self.hint_squares = []
+        self.status_text = f"Boten tenker ({self.num_simulations} simuleringer)..."
+        self._refresh_ui()
 
-            if msg_type == "move":
-                if self.thinking or self._state.is_terminal() or self._state.turn != self._human_color:
-                    self._sync_ui()
-                    return
-                from_sq = int(content["from"])
-                to_sq = int(content["to"])
-                action = _squares_to_action(self._state, from_sq, to_sq)
-                if action is None:
-                    self._sync_ui("Ulovlig trekk — prøv et av de grønne feltene!")
-                    return
+        res = self.mcts.search(self.state, add_noise=False)
+        action = res.select_action(temperature=0.0)
+        uci = format_action(self.state, action)
+        move_squares = _action_to_squares(self.state, action)
 
-                uci = format_action(self._state, action)
-                move_squares = _action_to_squares(self._state, action)
-                self._stack.append((self._state, list(self._last_move_squares)))
-                self._state = self._state.step(action)
-                self._moves.append(uci)
-                self._last_move_squares = move_squares
-                self.hint_move = []
-                self._sync_ui(f"Du spilte {uci}")
-                if not self._state.is_terminal():
-                    self._play_bot_turn()
+        self.top_moves = _format_top_moves(self.state, res, k=3)
+        self.white_eval = float(res.root_value if self.state.turn == WHITE else -res.root_value)
 
-            elif msg_type == "undo":
-                if self.thinking or not self._stack:
-                    return
-                steps = 2 if (len(self._stack) >= 2 and self._state.turn == self._human_color) else 1
-                for _ in range(steps):
-                    if self._stack:
-                        prev_state, prev_last = self._stack.pop()
-                        self._state = prev_state
-                        self._last_move_squares = prev_last
-                    if self._moves:
-                        self._moves.pop()
-                self.hint_move = []
-                self.top_moves = []
-                self._sync_ui("Angret siste trekk — din tur!")
+        self.stack.append((self.state, list(self.last_move_squares)))
+        self.state = self.state.step(action)
+        self.move_history.append(uci)
+        self.last_move_squares = move_squares
+        self.thinking = False
+        self.status_text = f"Boten spilte {uci} — din tur!"
+        self._refresh_ui()
 
-            elif msg_type == "hint":
-                if self.thinking or self._state.is_terminal():
-                    return
-                self.thinking = True
-                self.status_text = "Beregner tips..."
-                res = self._mcts.search(self._state, add_noise=False)
-                best_action = res.select_action(temperature=0.0)
-                best_uci = format_action(self._state, best_action)
-                self.hint_move = _action_to_squares(self._state, best_action)
-                self.top_moves = _format_top_moves(self._state, res, k=3)
-                self.white_eval = float(res.root_value if self._state.turn == WHITE else -res.root_value)
-                self.has_eval = True
-                self.thinking = False
-                self._sync_ui(f"Tips: {best_uci} (markert i blått)")
+    def do_hint(self) -> None:
+        if self.thinking or self.state.is_terminal():
+            return
+        self.thinking = True
+        self.status_text = "Beregner tips..."
+        self._refresh_ui()
 
-            elif msg_type == "flip":
-                if self.thinking:
-                    return
-                self._human_color = -self._human_color
-                self.hint_move = []
-                self._sync_ui(f"Du spiller nå som {'Hvit' if self._human_color == WHITE else 'Sort'}!")
-                if not self._state.is_terminal() and self._state.turn != self._human_color:
-                    self._play_bot_turn()
+        res = self.mcts.search(self.state, add_noise=False)
+        best_action = res.select_action(temperature=0.0)
+        best_uci = format_action(self.state, best_action)
+        self.hint_squares = _action_to_squares(self.state, best_action)
+        self.top_moves = _format_top_moves(self.state, res, k=3)
+        self.white_eval = float(res.root_value if self.state.turn == WHITE else -res.root_value)
+        self.thinking = False
+        self.status_text = f"Tips: {best_uci} (markert i blått)"
+        self._refresh_ui()
 
-            elif msg_type == "reset":
-                if self.thinking:
-                    return
-                self._state = _new_initial_state()
-                self._stack.clear()
-                self._moves.clear()
-                self._last_move_squares = []
-                self.hint_move = []
-                self.top_moves = []
-                self.has_eval = False
-                self._sync_ui(f"Nytt {mode}-parti! Du er {'Hvit' if self._human_color == WHITE else 'Sort'}.")
-                if self._state.turn != self._human_color:
-                    self._play_bot_turn()
+    def do_undo(self) -> None:
+        if self.thinking or not self.stack:
+            return
+        steps = 2 if (len(self.stack) >= 2 and self.state.turn == self.human_color) else 1
+        for _ in range(steps):
+            if self.stack:
+                prev_state, prev_last = self.stack.pop()
+                self.state = prev_state
+                self.last_move_squares = prev_last
+            if self.move_history:
+                self.move_history.pop()
+        self.selected_sq = None
+        self.hint_squares = []
+        self.top_moves = []
+        self.status_text = "Angret siste trekk — din tur!"
+        self._refresh_ui()
 
-    return ChessBoardWidget()
+    def do_flip(self) -> None:
+        if self.thinking:
+            return
+        self.human_color = -self.human_color
+        self.selected_sq = None
+        self.hint_squares = []
+        self.status_text = f"Du spiller nå som {'Hvit' if self.human_color == WHITE else 'Sort'}!"
+        self._refresh_ui()
+        if not self.state.is_terminal() and self.state.turn != self.human_color:
+            self._play_bot_turn()
+
+    def do_reset(self) -> None:
+        if self.thinking:
+            return
+        self.state = self._new_initial_state()
+        self.stack.clear()
+        self.move_history.clear()
+        self.last_move_squares = []
+        self.hint_squares = []
+        self.selected_sq = None
+        self.top_moves = []
+        self.white_eval = None
+        self.status_text = f"Nytt {self.mode}-parti! Du er {'Hvit' if self.human_color == WHITE else 'Sort'}."
+        self._refresh_ui()
+        if self.state.turn != self.human_color:
+            self._play_bot_turn()
+
+    def _refresh_ui(self) -> None:
+        n = self.board_size
+        sq_px = self.sq_px
+        flipped = self.human_color == BLACK
+        pieces = _state_to_unicode_list(self.state)
+        check_sq = _state_check_square(self.state)
+        legal_map = (
+            _state_legal_move_map(self.state)
+            if (not self.thinking and not self.state.is_terminal() and self.state.turn == self.human_color)
+            else {}
+        )
+        targets = set(legal_map.get(self.selected_sq, [])) if self.selected_sq is not None else set()
+
+        # Oppdater brett-rutene
+        for disp_idx, btn in enumerate(self._grid_buttons):
+            sq = self._display_idx_to_sq(disp_idx)
+            row, col = divmod(sq, n)
+            is_light = (row + col) % 2 == 1
+            glyph = pieces[sq]
+
+            # Velg bakgrunnsfarge etter prioritet
+            bg = "#eeeed2" if is_light else "#769656"
+            if sq in self.last_move_squares:
+                bg = "#f6f669" if is_light else "#baca2b"
+            if sq in self.hint_squares:
+                bg = "#7dd3fc"
+            if sq in targets:
+                bg = "#e89c5e" if glyph else ("#a9d884" if is_light else "#5c9e47")
+            if sq == self.selected_sq:
+                bg = "#f7e652"
+            if sq == check_sq:
+                bg = "#ef4444"
+
+            btn.description = glyph if glyph else ("•" if sq in targets else "")
+            btn.style.button_color = bg
+            btn.tooltip = f"{chr(ord('a') + col)}{row + 1}"
+
+        # Oppdater koordinat-etiketter rundt brettet
+        ranks = range(1, n + 1) if flipped else range(n, 0, -1)
+        rank_divs = "".join(
+            f'<div style="height:{sq_px}px;line-height:{sq_px}px;width:18px;text-align:center;'
+            f'font-size:12px;color:#aaaaaa;font-family:sans-serif;">{r}</div>'
+            for r in ranks
+        )
+        self._rank_labels.value = f"<div>{rank_divs}</div>"
+
+        files = [chr(ord("a") + c) for c in (range(n - 1, -1, -1) if flipped else range(n))]
+        file_spans = "".join(
+            f'<span style="display:inline-block;width:{sq_px}px;text-align:center;'
+            f'font-size:12px;color:#aaaaaa;font-family:sans-serif;">{f}</span>'
+            for f in files
+        )
+        self._file_labels.value = f'<div style="margin-left:20px;margin-top:2px;">{file_spans}</div>'
+
+        # Sluttstatus hvis partiet er ferdig
+        status = self.status_text
+        if self.state.is_terminal():
+            winner = self.state.get_winner()
+            reason = self.state.get_termination_reason()
+            if winner == 0:
+                status = f"Partiet endte REMIS ({reason})!"
+            elif winner == self.human_color:
+                status = f"Gratulerer — DU VANT ({reason})!"
+            else:
+                status = f"Boten vant ({reason})!"
+
+        eval_pct = 50.0 if self.white_eval is None else max(2.0, min(98.0, (self.white_eval + 1.0) * 50.0))
+        eval_txt = "—" if self.white_eval is None else f"{self.white_eval:+.2f}"
+
+        top_html = ""
+        if self.top_moves:
+            items = "".join(
+                f"<li><code>{uci}</code> — {visits} besøk ({pct}%)</li>"
+                for uci, visits, pct in self.top_moves
+            )
+            top_html = f"<div style='margin-top:8px;font-size:12px;'><b>Botens topp 3 vurderinger:</b><ul style='margin:4px 0 0 16px;padding:0;'>{items}</ul></div>"
+
+        self._info_html.value = f"""
+        <div style="font-family:sans-serif;">
+          <div style="font-size:14px;font-weight:bold;color:#ffd166;margin-bottom:8px;">{status}</div>
+          <div style="font-size:12px;margin-bottom:4px;">Botens vurdering (Hvit): <b>{eval_txt}</b></div>
+          <div style="width:100%;height:14px;background:#2b2b2b;border:1px solid #666;border-radius:7px;overflow:hidden;">
+            <div style="width:{eval_pct:.1f}%;height:100%;background:#f0f0f0;"></div>
+          </div>
+          {top_html}
+        </div>
+        """
+
+        pairs: List[str] = []
+        for i in range(0, len(self.move_history), 2):
+            no = i // 2 + 1
+            w_m = self.move_history[i]
+            b_m = self.move_history[i + 1] if i + 1 < len(self.move_history) else ""
+            pairs.append(f"{no}. {w_m} {b_m}".strip())
+        moves_txt = " &nbsp; ".join(pairs) if pairs else "(klikk på en brikke for å begynne!)"
+        self._moves_html.value = (
+            f'<div style="font-family:sans-serif;font-size:12px;color:#bbbbbb;'
+            f'margin-top:6px;max-height:110px;overflow-y:auto;"><b>Trekk:</b> {moves_txt}</div>'
+        )
+
+        # Deaktiver kontrollknapper mens boten tenker
+        for b in (self._btn_hint, self._btn_undo, self._btn_flip, self._btn_reset):
+            b.disabled = self.thinking
 
 
 def play_board(
@@ -910,32 +639,18 @@ def play_board(
     num_simulations: int = 150,
     c_puct: float = 1.5,
 ) -> Any:
-    """Viser det interaktive dra-og-slipp-brettet direkte i Colab/VS Code."""
-    return create_chess_widget(
-        model=model,
-        board_mode=board_mode,
-        human_side=human_side,
-        num_simulations=num_simulations,
-        c_puct=c_puct,
-    )
-
-
-def play_interactive(
-    model: AlphaZeroNet,
-    board_mode: str = "8x8",
-    human_side: str = "white",
-    num_simulations: int = 150,
-    c_puct: float = 1.5,
-) -> Any:
-    """Bakoverkompatibelt alias som viser dra-og-slipp-sjakkbrettet direkte."""
+    """Viser det klikkbare sjakkbrettet (100 % standard `ipywidgets`) direkte i VS Code/Colab."""
     from IPython.display import display
 
-    widget = play_board(
+    board = InteractiveChessBoard(
         model=model,
         board_mode=board_mode,
         human_side=human_side,
         num_simulations=num_simulations,
         c_puct=c_puct,
     )
-    display(widget)
-    return widget
+    display(board.widget)
+    return board
+
+
+play_interactive = play_board
