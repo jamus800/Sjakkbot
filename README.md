@@ -24,5 +24,6 @@ Vi starter med **5×5-sjakk (Gardner's Minichess)** for å raskt se at verdifunk
   - `selfplay.py` — Parallell selvspill-motor med temperatur-skjema.
   - `evaluate.py` — Evaluering mot `Random`, `Materiell-1ply`, `Materiell-2ply` og modell-mot-modell Arena.
   - `train.py` — Komplett AlphaZero-treningsløkke med FP16, gradient clipping og atomisk Google Drive-lagring/resume.
+  - `play.py` — Interaktivt SVG-sjakkbrett med live evalueringsbar og botens topp 3 vurderinger for både 5×5 og 8×8.
 - `tests/` — Automatiske tester for å sikre at spillreglene og AI-modulene er uten bugs.
 - `notebooks/` — Tynne Jupyter/Colab-notebooks for å kjøre tester og trening på Colab GPU.
