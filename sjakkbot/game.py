@@ -430,6 +430,9 @@ class GardnerState:
     max_halfmove_clock: int = 50
     position_counts: Dict[Tuple[Tuple[int, ...], int], int] = field(default_factory=dict)
 
+    board_size: int = field(default=BOARD_SIZE, init=False, repr=False, compare=False)
+    action_size: int = field(default=ACTION_SIZE, init=False, repr=False, compare=False)
+
     # Interne cacher (beregnes kun ved behov)
     _legal_actions: Optional[List[int]] = field(default=None, init=False, repr=False, compare=False)
     _terminal_info: Optional[Tuple[bool, Optional[float], str]] = field(

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import numpy as np
 
@@ -47,8 +47,11 @@ PIECE_VALUES: Dict[int, float] = {
 }
 
 
-def material_score(state: GardnerState, perspective: int) -> float:
-    """Klassisk sjakkvurdering (kun brukt av baseline-botene — ALDRI av AlphaZero!)."""
+def material_score(state: Any, perspective: int) -> float:
+    """Klassisk sjakkvurdering for 5x5 og 8x8 (kun brukt av baseline-botene — ALDRI av AlphaZero!)."""
+    if hasattr(state, "material_score"):
+        return float(state.material_score(perspective))
+
     if state.is_terminal():
         winner = state.get_winner()
         if winner == 0 or winner is None:
@@ -184,13 +187,14 @@ def _generate_paired_openings(
     num_games: int,
     opening_plies: int,
     rng: np.random.Generator,
-) -> List[Tuple[GardnerState, int]]:
+    initial_state_fn: Callable[[], Any] = GardnerState.initial,
+) -> List[Tuple[Any, int]]:
     """Lager `num_games` startoppsett (parvise åpninger der modellen spiller både Hvit og Sort)."""
-    setups: List[Tuple[GardnerState, int]] = []
+    setups: List[Tuple[Any, int]] = []
     num_pairs = (num_games + 1) // 2
 
     for _ in range(num_pairs):
-        state = GardnerState.initial()
+        state = initial_state_fn()
         for _ in range(opening_plies):
             if state.is_terminal():
                 break
@@ -210,6 +214,7 @@ def play_match_vs_agent(
     mcts_config: Optional[MCTSConfig] = None,
     opening_plies: int = 2,
     rng: Optional[np.random.Generator] = None,
+    initial_state_fn: Callable[[], Any] = GardnerState.initial,
 ) -> MatchResult:
     """Spiller `num_games` parallelle evalueringspartier mellom vår modell og en baseline-bot."""
     gen = rng if rng is not None else np.random.default_rng(12345)
@@ -217,7 +222,7 @@ def play_match_vs_agent(
     mcts = MCTS.from_model(model, config=cfg, rng=gen)
 
     t0 = time.perf_counter()
-    setups = _generate_paired_openings(num_games, opening_plies, gen)
+    setups = _generate_paired_openings(num_games, opening_plies, gen, initial_state_fn=initial_state_fn)
     # Hvert element er [current_state, model_color]
     active: List[List[object]] = [[st, color] for st, color in setups]
 
@@ -283,6 +288,7 @@ def play_model_arena(
     mcts_config: Optional[MCTSConfig] = None,
     opening_plies: int = 2,
     rng: Optional[np.random.Generator] = None,
+    initial_state_fn: Callable[[], Any] = GardnerState.initial,
 ) -> MatchResult:
     """Spiller `num_games` parallelle kamper mellom to `AlphaZeroNet`-versjoner."""
     gen = rng if rng is not None else np.random.default_rng(54321)
@@ -291,7 +297,7 @@ def play_model_arena(
     mcts_baseline = MCTS.from_model(baseline, config=cfg, rng=gen)
 
     t0 = time.perf_counter()
-    setups = _generate_paired_openings(num_games, opening_plies, gen)
+    setups = _generate_paired_openings(num_games, opening_plies, gen, initial_state_fn=initial_state_fn)
     active: List[List[object]] = [[st, color] for st, color in setups]
 
     wins = 0

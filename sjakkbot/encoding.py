@@ -21,7 +21,7 @@ eneste vekt må forkastes.
 
 from __future__ import annotations
 
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -64,8 +64,11 @@ PLANE_NAMES = (
 )
 
 
-def encode_state(state: GardnerState) -> np.ndarray:
-    """Koder én 5x5 `GardnerState` til en float32 NumPy-array med form `(20, 5, 5)`."""
+def encode_state(state: Any) -> np.ndarray:
+    """Koder en 5x5 (`GardnerState`) eller 8x8 (`Chess8x8State`) til `(20, H, W)` float32."""
+    if hasattr(state, "to_tensor"):
+        return state.to_tensor()
+
     planes = np.zeros((NUM_INPUT_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32)
 
     # 1. Brikkekanaler (0..11) i kanonisk perspektiv
@@ -96,8 +99,8 @@ def encode_state(state: GardnerState) -> np.ndarray:
     return planes
 
 
-def encode_states(states: Sequence[GardnerState]) -> np.ndarray:
-    """Koder en liste med stillinger til en batch med form `(B, 20, 5, 5)`."""
+def encode_states(states: Sequence[Any]) -> np.ndarray:
+    """Koder en liste med 5x5- eller 8x8-stillinger til en batch `(B, 20, H, W)`."""
     if not states:
         return np.zeros((0, NUM_INPUT_PLANES, BOARD_SIZE, BOARD_SIZE), dtype=np.float32)
     return np.stack([encode_state(s) for s in states], axis=0)

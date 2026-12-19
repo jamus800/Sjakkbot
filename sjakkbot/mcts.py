@@ -299,11 +299,13 @@ class MCTS:
                     leaf.expand(probs)
                     _backpropagate(leaf, float(val))
 
-        # 3. Samle besøkstall og treningspolicy π for hver rot
+        # 3. Samle besøkstall og treningspolicy π for hver rot (støtter både 5x5 og 8x8!)
         results: List[MCTSResult] = []
         for root in roots:
+            assert root.state is not None
+            action_size = getattr(root.state, "action_size", ACTION_SIZE)
             visit_counts = {action: child.visit_count for action, child in root.children.items()}
-            visit_probs = np.zeros(ACTION_SIZE, dtype=np.float32)
+            visit_probs = np.zeros(action_size, dtype=np.float32)
             total_visits = sum(visit_counts.values())
             if total_visits > 0:
                 for action, count in visit_counts.items():

@@ -16,6 +16,7 @@ Vi starter med **5×5-sjakk (Gardner's Minichess)** for å raskt se at verdifunk
 
 - `sjakkbot/` — All Python-kode for spillet og AI-en.
   - `game.py` — 5×5 Gardner-sjakk med lovlige trekk, kanonisk perspektiv og AlphaZeros 73-plans trekk-koding.
+  - `chess8x8.py` — Full 8×8-sjakk (`python-chess`) med eksakt samme 20-kanals & 73-plans format for direkte 5×5 → 8×8 vektoverføring.
   - `encoding.py` — Oversetter brettet til en 20-kanals tensor (felles for 5×5 og 8×8).
   - `model.py` — Brettstørrelse-uavhengig AlphaZero ResNet (~2,56M parametere, 8 blokker × 128 kanaler) som kan overføres direkte fra 5×5 til 8×8.
   - `mcts.py` — Batched Monte Carlo Tree Search (PUCT, Dirichlet-støy, lat barn-generering og parallell GPU-batching).
