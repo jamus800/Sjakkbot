@@ -918,3 +918,24 @@ def play_board(
         num_simulations=num_simulations,
         c_puct=c_puct,
     )
+
+
+def play_interactive(
+    model: AlphaZeroNet,
+    board_mode: str = "8x8",
+    human_side: str = "white",
+    num_simulations: int = 150,
+    c_puct: float = 1.5,
+) -> Any:
+    """Bakoverkompatibelt alias som viser dra-og-slipp-sjakkbrettet direkte."""
+    from IPython.display import display
+
+    widget = play_board(
+        model=model,
+        board_mode=board_mode,
+        human_side=human_side,
+        num_simulations=num_simulations,
+        c_puct=c_puct,
+    )
+    display(widget)
+    return widget
