@@ -16,5 +16,7 @@ Vi starter med **5×5-sjakk (Gardner's Minichess)** for å raskt se at verdifunk
 
 - `sjakkbot/` — All Python-kode for spillet og AI-en.
   - `game.py` — 5×5 Gardner-sjakk med lovlige trekk, kanonisk perspektiv og action-encoding.
+  - `encoding.py` — Oversetter en 5×5-stilling til en `(15, 5, 5)` tall-tensor for PyTorch.
+  - `model.py` — AlphaZero-inspirert ResNet med Policy-hode, Value-hode og tapsfunksjon.
 - `tests/` — Automatiske tester for å sikre at spillreglene og AI-modulene er uten bugs.
 - `notebooks/` — Tynne Jupyter/Colab-notebooks for å kjøre tester og trening på Colab GPU.
