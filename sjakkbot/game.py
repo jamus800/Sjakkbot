@@ -1,4 +1,4 @@
-"""5x5-sjakk (Gardner's Minichess) designet spesielt for AlphaZero-trening.
+"""5x5-sjakk (Gardner's Minichess) med AlphaZeros 73-plans trekk-koding.
 
 Hvorfor 5x5 først?
 - Det er ekte sjakk med alle seks brikketyper (konge, dronning, tårn, løper,
@@ -20,13 +20,18 @@ Startstilling (Gardner's Minichess):
       +----------
         a b c d e
 
-Kanonisk perspektiv (viktig AlphaZero-konsept):
-- Når vi gir brettet til det nevrale nettverket, speiler vi brettet vertikalt og
-  snur fargene når det er Sort sin tur.
-- Da ser nettverket ALLTID brettet fra sitt eget ståsted: «mine brikker nederst,
-  motstanderens brikker øverst».
-- Trekk (actions) kodes derfor også i kanonisk perspektiv som `from_sq * 25 + to_sq`
-  (625 mulige tall: 0..624).
+AlphaZero 73-plans trekk-koding (100 % kompatibel med 8x8!):
+- Hvert trekk kodes relativt fra startruten `(from_row, from_col)` i kanonisk
+  perspektiv (der egne brikker alltid er nederst og går oppover):
+  - Plan  0..55: Dronning-lignende trekk (8 retninger × 1..7 steg; inkluderer
+                 tårn, løper, konge, bonde og bondeforvandling til dronning)
+  - Plan 56..63: 8 springertrekk
+  - Plan 64..72: 9 underforvandlinger (3 retninger × {springer, løper, tårn};
+                 ubrukt/maskert i 5x5, klart for 8x8)
+- Action-ID er `plane * NUM_SQUARES + from_sq`, som matcher direkte med
+  PyTorch-output `(73, H, W).flatten(1)`:
+  - På 5x5: `73 * 25 = 1825` actions
+  - På 8x8: `73 * 64 = 4672` actions — med EKSAKT samme nevrale nettverk!
 """
 
 from __future__ import annotations
@@ -36,7 +41,8 @@ from typing import Dict, List, Optional, Tuple
 
 BOARD_SIZE = 5
 NUM_SQUARES = BOARD_SIZE * BOARD_SIZE  # 25
-ACTION_SIZE = NUM_SQUARES * NUM_SQUARES  # 625
+NUM_ACTION_PLANES = 73
+ACTION_SIZE = NUM_ACTION_PLANES * NUM_SQUARES  # 73 * 25 = 1825
 
 # Farger
 WHITE = 1
@@ -92,13 +98,33 @@ PIECE_TO_UNICODE: Dict[int, str] = {
     -KING: "♚",
 }
 
-KNIGHT_OFFSETS: Tuple[Tuple[int, int], ...] = (
-    (-2, -1), (-2, 1), (-1, -2), (-1, 2),
-    (1, -2), (1, 2), (2, -1), (2, 1),
+# Fast rekkefølge på retninger for AlphaZero 73-plans trekk-koding (identisk for 5x5 og 8x8)
+QUEEN_DIRS: Tuple[Tuple[int, int], ...] = (
+    (1, 0),    # 0: Nord (fremover)
+    (1, 1),    # 1: Nordøst
+    (0, 1),    # 2: Øst
+    (-1, 1),   # 3: Sørøst
+    (-1, 0),   # 4: Sør (bakover)
+    (-1, -1),  # 5: Sørvest
+    (0, -1),   # 6: Vest
+    (1, -1),   # 7: Nordvest
 )
+QUEEN_DIR_TO_INDEX: Dict[Tuple[int, int], int] = {d: i for i, d in enumerate(QUEEN_DIRS)}
+
+KNIGHT_OFFSETS: Tuple[Tuple[int, int], ...] = (
+    (2, 1), (1, 2), (-1, 2), (-2, 1),
+    (-2, -1), (-1, -2), (1, -2), (2, -1),
+)
+KNIGHT_OFFSET_TO_INDEX: Dict[Tuple[int, int], int] = {
+    d: i for i, d in enumerate(KNIGHT_OFFSETS)
+}
+
+UNDERPROMOTION_PIECES: Tuple[int, ...] = (KNIGHT, BISHOP, ROOK)
+UNDERPROMOTION_TO_INDEX: Dict[int, int] = {p: i for i, p in enumerate(UNDERPROMOTION_PIECES)}
+
 BISHOP_DIRS: Tuple[Tuple[int, int], ...] = ((-1, -1), (-1, 1), (1, -1), (1, 1))
 ROOK_DIRS: Tuple[Tuple[int, int], ...] = ((-1, 0), (1, 0), (0, -1), (0, 1))
-KING_DIRS: Tuple[Tuple[int, int], ...] = BISHOP_DIRS + ROOK_DIRS
+KING_DIRS: Tuple[Tuple[int, int], ...] = QUEEN_DIRS
 
 
 def flip_square(sq: int) -> int:
@@ -124,23 +150,76 @@ def str_to_square(text: str) -> int:
     return row * BOARD_SIZE + col
 
 
-def encode_move(from_sq: int, to_sq: int, turn: int) -> int:
-    """Koder et reelt brett-trekk (from_sq, to_sq) til en kanonisk action (0..624)."""
+def encode_move(
+    from_sq: int,
+    to_sq: int,
+    turn: int,
+    promotion: Optional[int] = None,
+) -> int:
+    """Koder et reelt trekk `(from_sq, to_sq)` til en kanonisk AlphaZero-action (0..1824)."""
     if turn == BLACK:
         from_sq = flip_square(from_sq)
         to_sq = flip_square(to_sq)
-    return from_sq * NUM_SQUARES + to_sq
+
+    from_row, from_col = divmod(from_sq, BOARD_SIZE)
+    to_row, to_col = divmod(to_sq, BOARD_SIZE)
+    dr = to_row - from_row
+    dc = to_col - from_col
+
+    if promotion is not None and promotion in UNDERPROMOTION_TO_INDEX:
+        if dr != 1 or dc not in (-1, 0, 1):
+            raise ValueError(f"Ugyldig underforvandlingsretning: dr={dr}, dc={dc}")
+        plane = 64 + (dc + 1) * 3 + UNDERPROMOTION_TO_INDEX[promotion]
+    elif (dr, dc) in KNIGHT_OFFSET_TO_INDEX:
+        plane = 56 + KNIGHT_OFFSET_TO_INDEX[(dr, dc)]
+    elif (dr != 0 or dc != 0) and (dr == 0 or dc == 0 or abs(dr) == abs(dc)):
+        dist = max(abs(dr), abs(dc))
+        if not (1 <= dist <= 7):
+            raise ValueError(f"Ugyldig steglengde: {dist}")
+        step_dir = (0 if dr == 0 else (1 if dr > 0 else -1), 0 if dc == 0 else (1 if dc > 0 else -1))
+        dir_idx = QUEEN_DIR_TO_INDEX[step_dir]
+        plane = dir_idx * 7 + (dist - 1)
+    else:
+        raise ValueError(
+            f"Trekket ({from_row},{from_col})->({to_row},{to_col}) passer ikke i 73-plans koding."
+        )
+
+    return plane * NUM_SQUARES + from_sq
 
 
 def decode_action(action: int, turn: int) -> Tuple[int, int]:
-    """Dekoder en kanonisk action (0..624) tilbake til reelle ruter (from_sq, to_sq)."""
+    """Dekoder en kanonisk AlphaZero-action (0..1824) tilbake til reelle ruter `(from_sq, to_sq)`."""
     if not (0 <= action < ACTION_SIZE):
         raise ValueError(f"Action utenfor gyldig område (0..{ACTION_SIZE - 1}): {action}")
-    from_sq, to_sq = divmod(action, NUM_SQUARES)
+
+    plane, c_from = divmod(action, NUM_SQUARES)
+    from_row, from_col = divmod(c_from, BOARD_SIZE)
+
+    if plane < 56:
+        dir_idx, dist_minus_1 = divmod(plane, 7)
+        sr, sc = QUEEN_DIRS[dir_idx]
+        dist = dist_minus_1 + 1
+        to_row = from_row + sr * dist
+        to_col = from_col + sc * dist
+    elif plane < 64:
+        dr, dc = KNIGHT_OFFSETS[plane - 56]
+        to_row = from_row + dr
+        to_col = from_col + dc
+    else:
+        dir_offset, _ = divmod(plane - 64, 3)
+        to_row = from_row + 1
+        to_col = from_col + (dir_offset - 1)
+
+    if not (0 <= to_row < BOARD_SIZE and 0 <= to_col < BOARD_SIZE):
+        raise ValueError(
+            f"Action {action} (plane={plane}, from={square_to_str(c_from)}) "
+            f"peker utenfor 5x5-brettet til ({to_row}, {to_col})."
+        )
+
+    c_to = to_row * BOARD_SIZE + to_col
     if turn == BLACK:
-        from_sq = flip_square(from_sq)
-        to_sq = flip_square(to_sq)
-    return from_sq, to_sq
+        return flip_square(c_from), flip_square(c_to)
+    return c_from, c_to
 
 
 def action_to_uci(action: int, turn: int) -> str:
@@ -241,11 +320,9 @@ def _generate_pseudo_legal_moves(board: List[int], color: int) -> List[Tuple[int
         if piece_type == PAWN:
             nr = row + color
             if 0 <= nr < BOARD_SIZE:
-                # Ett steg rett frem hvis ruten er ledig
                 forward_sq = nr * BOARD_SIZE + col
                 if board[forward_sq] == EMPTY:
                     moves.append((sq, forward_sq))
-                # Slå diagonalt
                 for dc in (-1, 1):
                     nc = col + dc
                     if 0 <= nc < BOARD_SIZE:
@@ -275,7 +352,7 @@ def _generate_pseudo_legal_moves(board: List[int], color: int) -> List[Tuple[int
             elif piece_type == ROOK:
                 dirs = ROOK_DIRS
             else:  # QUEEN
-                dirs = KING_DIRS
+                dirs = QUEEN_DIRS
 
             for dr, dc in dirs:
                 nr, nc = row + dr, col + dc
@@ -393,14 +470,13 @@ class GardnerState:
             king_sq = _find_king(board_list, self.turn)
             if not is_square_attacked(board_list, king_sq, -self.turn):
                 legal.append((from_sq, to_sq))
-            # Tilbakestill brettet for å unngå unødvendig kopi per trekk
             board_list[from_sq] = moved
             board_list[to_sq] = captured
 
         return legal
 
     def get_legal_actions(self) -> List[int]:
-        """Returnerer alle lovlige kanoniske actions (0..624) sortert stigende."""
+        """Returnerer alle lovlige kanoniske actions (0..1824) sortert stigende."""
         if self._legal_actions is None:
             actions = [
                 encode_move(from_sq, to_sq, self.turn)
@@ -411,7 +487,7 @@ class GardnerState:
         return self._legal_actions
 
     def get_legal_action_mask(self) -> List[int]:
-        """Returnerer en liste av lengde 625 med 1 for lovlige actions og 0 ellers."""
+        """Returnerer en liste av lengde 1825 med 1 for lovlige actions og 0 ellers."""
         mask = [0] * ACTION_SIZE
         for action in self.get_legal_actions():
             mask[action] = 1
@@ -422,8 +498,7 @@ class GardnerState:
         legal_actions = self.get_legal_actions()
         if action not in legal_actions:
             raise ValueError(
-                f"Ulovlig trekk (action={action}, uci={action_to_uci(action, self.turn)}) "
-                f"for {'Hvit' if self.turn == WHITE else 'Sort'}."
+                f"Ulovlig trekk (action={action}) for {'Hvit' if self.turn == WHITE else 'Sort'}."
             )
 
         from_sq, to_sq = decode_action(action, self.turn)
@@ -432,13 +507,11 @@ class GardnerState:
         next_board_tuple = tuple(next_board)
         next_turn = -self.turn
 
-        # Oppdater 50-trekks-teller (nullstilles ved bondetrekk eller slag)
         if abs(moved) == PAWN or captured != EMPTY:
             next_halfmove_clock = 0
         else:
             next_halfmove_clock = self.halfmove_clock + 1
 
-        # Oppdater telling av stillinger for trefoldig gjentakelse
         next_counts = dict(self.position_counts)
         pos_key = (next_board_tuple, next_turn)
         next_counts[pos_key] = next_counts.get(pos_key, 0) + 1
@@ -458,16 +531,13 @@ class GardnerState:
         if self._terminal_info is not None:
             return self._terminal_info
 
-        # 1. Ingen lovlige trekk -> sjakkmatt eller patt (alltid høyest prioritet)
         if not self.get_legal_actions():
             if self.is_in_check():
-                # Spilleren i trekket er satt sjakkmatt og har tapt (-1.0)
                 self._terminal_info = (True, -1.0, "checkmate")
             else:
                 self._terminal_info = (True, 0.0, "stalemate")
             return self._terminal_info
 
-        # 2. Remis-regler
         pos_key = (self.board, self.turn)
         if self.position_counts.get(pos_key, 0) >= 3:
             self._terminal_info = (True, 0.0, "threefold_repetition")
@@ -510,11 +580,7 @@ class GardnerState:
         return self._compute_terminal_info()[2]
 
     def get_canonical_board(self) -> Tuple[int, ...]:
-        """Returnerer brettet sett fra spilleren i trekket (mine brikker > 0, nederst).
-
-        Hvis det er Hvit sin tur, returneres brettet uendret.
-        Hvis det er Sort sin tur, speiles brettet vertikalt og alle fortegn snus.
-        """
+        """Returnerer brettet sett fra spilleren i trekket (mine brikker > 0, nederst)."""
         if self.turn == WHITE:
             return self.board
         canonical = [EMPTY] * NUM_SQUARES

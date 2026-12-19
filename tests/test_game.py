@@ -66,12 +66,30 @@ def test_canonical_symmetry_between_white_and_black() -> None:
 
 
 def test_encode_decode_roundtrip() -> None:
+    """Alle gyldige sjakkvektorer (dronninglinjer + springerhopp) skal kode/dekode tapfritt."""
+    knight_deltas = {
+        (2, 1), (1, 2), (-1, 2), (-2, 1),
+        (-2, -1), (-1, -2), (1, -2), (2, -1),
+    }
     for turn in (WHITE, BLACK):
+        seen_actions: set[int] = set()
         for from_sq in range(NUM_SQUARES):
+            assert flip_square(flip_square(from_sq)) == from_sq
+            fr, fc = divmod(from_sq, 5)
             for to_sq in range(NUM_SQUARES):
+                if from_sq == to_sq:
+                    continue
+                tr, tc = divmod(to_sq, 5)
+                dr, dc = tr - fr, tc - fc
+                is_queen_move = dr == 0 or dc == 0 or abs(dr) == abs(dc)
+                is_knight_move = (dr, dc) in knight_deltas
+                if not (is_queen_move or is_knight_move):
+                    continue
                 action = encode_move(from_sq, to_sq, turn)
+                assert 0 <= action < ACTION_SIZE
+                assert action not in seen_actions
+                seen_actions.add(action)
                 assert decode_action(action, turn) == (from_sq, to_sq)
-                assert flip_square(flip_square(from_sq)) == from_sq
 
 
 def test_pinned_piece_cannot_expose_king() -> None:
