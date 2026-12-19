@@ -21,6 +21,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -506,6 +507,124 @@ class ChessGameSession:
             return self._snapshot_unlocked()
 
 
+def _verify_tunnel_url(url: str, timeout: float = 15.0) -> bool:
+    """Verifiserer ende-til-ende at den offentlige tunnel-lenken faktisk svarer med HTTP 200 JSON."""
+    deadline = time.monotonic() + timeout
+    probe_url = f"{url.rstrip('/')}/api/state"
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(
+                probe_url,
+                headers={"User-Agent": "Sjakkbot-HealthCheck/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=4.0) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if "board_size" in data:
+                        return True
+        except Exception:
+            pass
+        time.sleep(0.8)
+    return False
+
+
+def _terminate_proc(proc: Optional[subprocess.Popen[str]]) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _start_gradio_tunnel(port: int) -> Tuple[Optional[subprocess.Popen[str]], str]:
+    """Bruker Colabs forhåndsinstallerte Gradio FRP-tunnel (`*.gradio.live`, wildcard DNS)."""
+    import inspect
+    import secrets
+
+    from gradio.networking import setup_tunnel
+
+    sig = inspect.signature(setup_tunnel)
+    kwargs: Dict[str, Any] = {
+        "local_host": "127.0.0.1",
+        "local_port": port,
+        "share_token": secrets.token_urlsafe(32),
+    }
+    if "share_server_address" in sig.parameters:
+        kwargs["share_server_address"] = None
+    if "share_server_tls_certificate" in sig.parameters:
+        kwargs["share_server_tls_certificate"] = None
+    url = str(setup_tunnel(**kwargs)).rstrip("/")
+    if not url.startswith("http"):
+        raise RuntimeError(f"Uventet Gradio-URL: {url!r}")
+    return None, url
+
+
+def _start_localhost_run_tunnel(
+    port: int, timeout: float = 15.0
+) -> Tuple[subprocess.Popen[str], str]:
+    """Bruker innebygd `ssh` mot `localhost.run` (`*.lhr.life`, wildcard DNS, null nedlasting)."""
+    import shutil
+
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise RuntimeError("Fant ikke 'ssh' på systemet.")
+
+    proc = subprocess.Popen(
+        [
+            ssh_bin,
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ServerAliveInterval=25",
+            "-o",
+            "ConnectTimeout=8",
+            "-R",
+            f"80:127.0.0.1:{port}",
+            "nokey@localhost.run",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    url_holder: List[str] = []
+    recent_lines: List[str] = []
+    url_event = threading.Event()
+    pattern = re.compile(r"https://[a-z0-9-]+\.lhr\.life")
+
+    def _drain_logs() -> None:
+        assert proc.stdout is not None
+        for line in iter(proc.stdout.readline, ""):
+            if len(recent_lines) < 40:
+                recent_lines.append(line.strip())
+            if not url_holder:
+                m = pattern.search(line)
+                if m:
+                    url_holder.append(m.group(0))
+                    url_event.set()
+
+    threading.Thread(target=_drain_logs, daemon=True).start()
+
+    if not url_event.wait(timeout=timeout):
+        _terminate_proc(proc)
+        tail = " | ".join(recent_lines[-4:])
+        raise RuntimeError(f"localhost.run svarte ikke innen {timeout:.0f}s ({tail}).")
+
+    return proc, url_holder[0]
+
+
 def _ensure_cloudflared_binary() -> str:
     """Finner eller laster ned Cloudflare Quick Tunnel-binæren til /tmp/cloudflared."""
     import shutil
@@ -564,13 +683,42 @@ def _start_cloudflare_tunnel(port: int, timeout: float = 25.0) -> Tuple[subproce
     threading.Thread(target=_drain_logs, daemon=True).start()
 
     if not url_event.wait(timeout=timeout):
-        proc.terminate()
+        _terminate_proc(proc)
         tail = " | ".join(recent_lines[-5:])
         raise RuntimeError(f"Cloudflare-tunnel svarte ikke innen {timeout:.0f}s ({tail}).")
 
-    # Vent inntil 4 sekunder slik at Cloudflare har registrert ruten før første klikk
-    ready_event.wait(timeout=4.0)
+    ready_event.wait(timeout=5.0)
     return proc, url_holder[0]
+
+
+def _start_verified_tunnel(
+    port: int, timeout: float = 25.0
+) -> Tuple[str, Optional[subprocess.Popen[str]], str]:
+    """Prøver wildcard-DNS-tunneler først (`gradio.live` -> `lhr.life` -> `trycloudflare.com`)
+    og bekrefter live HTTP 200 JSON før lenken returneres til brukeren!"""
+    errors: List[str] = []
+
+    providers = [
+        ("gradio.live", lambda: _start_gradio_tunnel(port), 12.0, 0.0),
+        ("lhr.life", lambda: _start_localhost_run_tunnel(port, timeout=min(15.0, timeout)), 12.0, 0.0),
+        ("trycloudflare.com", lambda: _start_cloudflare_tunnel(port, timeout=timeout), 20.0, 4.0),
+    ]
+
+    for name, starter, verify_timeout, extra_dns_wait in providers:
+        proc: Optional[subprocess.Popen[str]] = None
+        try:
+            proc, url = starter()
+            if _verify_tunnel_url(url, timeout=verify_timeout):
+                if extra_dns_wait > 0:
+                    time.sleep(extra_dns_wait)
+                return name, proc, url
+            _terminate_proc(proc)
+            errors.append(f"{name}: lenken {url} svarte ikke på HTTP 200-sjekk")
+        except Exception as exc:
+            _terminate_proc(proc)
+            errors.append(f"{name}: {exc}")
+
+    raise RuntimeError(" | ".join(errors))
 
 
 def _make_request_handler(session: ChessGameSession) -> type[BaseHTTPRequestHandler]:
@@ -641,7 +789,7 @@ def _make_request_handler(session: ChessGameSession) -> type[BaseHTTPRequestHand
 
 
 class ChessWebApp:
-    """Bakgrunnsserver + Cloudflare Quick Tunnel for drag-and-drop sjakkbrettet."""
+    """Bakgrunnsserver + verifisert HTTPS-tunnel for drag-and-drop sjakkbrettet."""
 
     def __init__(
         self,
@@ -654,6 +802,7 @@ class ChessWebApp:
         self.port: int = int(self.server.server_address[1])
         self.local_url: str = f"http://127.0.0.1:{self.port}"
         self.public_url: Optional[str] = None
+        self.tunnel_provider: Optional[str] = None
         self.tunnel_error: Optional[str] = None
         self._tunnel_proc: Optional[subprocess.Popen[str]] = None
 
@@ -662,7 +811,7 @@ class ChessWebApp:
 
         if use_tunnel:
             try:
-                self._tunnel_proc, self.public_url = _start_cloudflare_tunnel(
+                self.tunnel_provider, self._tunnel_proc, self.public_url = _start_verified_tunnel(
                     self.port, timeout=tunnel_timeout
                 )
             except Exception as exc:
@@ -674,16 +823,8 @@ class ChessWebApp:
             self.server.server_close()
         except Exception:
             pass
-        if self._tunnel_proc is not None:
-            try:
-                self._tunnel_proc.terminate()
-                self._tunnel_proc.wait(timeout=3.0)
-            except Exception:
-                try:
-                    self._tunnel_proc.kill()
-                except Exception:
-                    pass
-            self._tunnel_proc = None
+        _terminate_proc(self._tunnel_proc)
+        self._tunnel_proc = None
 
 
 def play_board(
@@ -695,7 +836,7 @@ def play_board(
     calibrate_8x8: bool = False,
     use_tunnel: bool = True,
 ) -> ChessWebApp:
-    """Starter det interaktive drag-and-drop sjakkbrettet i nettleseren via Cloudflare-lenke."""
+    """Starter det interaktive drag-and-drop sjakkbrettet i nettleseren via verifisert HTTPS-lenke."""
     global _ACTIVE_APP
     if _ACTIVE_APP is not None:
         _ACTIVE_APP.stop()
@@ -714,10 +855,13 @@ def play_board(
 
     url = app.public_url or app.local_url
     if app.public_url:
-        print(f"♟️  Sjakkbrettet er klart! Klikk lenken for å spille i nettleseren:\n    {app.public_url}")
-        print("    (Tips: Du kan både dra brikkene og klikke, og bytte mellom 8x8 og 5x5 rett i nettleseren!)")
+        print(
+            f"♟️  Sjakkbrettet er klart og verifisert (via {app.tunnel_provider})!\n"
+            f"    Klikk lenken for å spille i nettleseren:\n    {app.public_url}"
+        )
+        print("    (Du kan både dra brikkene og klikke, og bytte mellom 8x8 og 5x5 rett i nettleseren!)")
     else:
-        print(f"⚠️  Kunne ikke åpne Cloudflare-tunnel ({app.tunnel_error}).")
+        print(f"⚠️  Kunne ikke åpne offentlig tunnel ({app.tunnel_error}).")
         print(f"    Lokal server kjører på: {app.local_url}")
 
     try:
@@ -731,7 +875,7 @@ def play_board(
                                 background:#1e293b;border:1px solid #334155;color:#f8fafc;
                                 font-family:system-ui,-apple-system,sans-serif;max-width:560px;">
                       <div style="font-size:15px;font-weight:700;margin-bottom:8px;">
-                        ♟️ AlphaZero Sjakkbot ({board_mode}) — klar til spill!
+                        ♟️ AlphaZero Sjakkbot ({board_mode}) — klar og verifisert ({app.tunnel_provider})!
                       </div>
                       <a href="{url}" target="_blank" rel="noopener noreferrer"
                          style="display:inline-block;padding:10px 18px;border-radius:8px;
