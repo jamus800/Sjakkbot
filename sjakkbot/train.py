@@ -57,9 +57,11 @@ def _board_geometry(board_mode: str) -> Tuple[int, int]:
 
 def _build_eval_opponents(names: Tuple[str, ...]) -> List[Agent]:
     registry = {
-        "random": RandomAgent,
-        "material_1ply": GreedyMaterialAgent,
-        "material_2ply": MinimaxMaterialAgent,
+        "random": lambda: RandomAgent(),
+        "material_1ply": lambda: GreedyMaterialAgent(),
+        "material_2ply": lambda: MinimaxMaterialAgent(depth=2),
+        "material_3ply": lambda: MinimaxMaterialAgent(depth=3),
+        "material_4ply": lambda: MinimaxMaterialAgent(depth=4),
     }
     opponents: List[Agent] = []
     for raw_name in names:
@@ -136,9 +138,9 @@ class TrainConfig:
             "temp_threshold_ply": 24,
             "max_plies": 200,
             "max_halfmove_clock": 100,
-            "replay_buffer_capacity": 150_000,
+            "replay_buffer_capacity": 250_000,
             "batch_size": 256,
-            "train_steps_per_iteration": 250,
+            "train_steps_per_iteration": 350,
             "learning_rate": 5e-4,  # Skånsom LR ved videreutvikling fra forankret 5x5-modell
             "weight_decay": 1e-4,
             "max_grad_norm": 1.0,
@@ -147,9 +149,9 @@ class TrainConfig:
             "eval_games": 10,
             "eval_simulations": 64,
             "eval_max_plies": 160,
-            "eval_opponents": ("random", "material_1ply"),
+            "eval_opponents": ("material_1ply", "material_4ply"),
             "checkpoint_dir": checkpoint_dir,
-            "snapshot_every": 5,
+            "snapshot_every": 4,
             "seed": 42,
         }
         defaults.update(overrides)

@@ -151,3 +151,19 @@ def test_trainer_8x8_transfer_from_5x5_anchor_and_resume(tmp_path: Path) -> None
     resumed.train(num_iterations=1)
     assert resumed.iteration == 2
     assert len(resumed.history) == 2
+
+
+def test_minimax_4ply_8x8_finds_mate_in_two() -> None:
+    pytest.importorskip("chess")
+    from sjakkbot.chess8x8 import Chess8x8State
+    from sjakkbot.evaluate import MinimaxMaterialAgent
+
+    # Klassisk bakradsmatt med tårnoffer (unik tvungen matt i 2 = 3 halvtrekk):
+    # Sort: Kg8, Pf7/Pg7/Ph7, Ra8. Hvit: Re2, Re1, Kg1.
+    # 1. Re8+ (e2e8) Rxe8 2. Rxe8# — krever dybde >= 3 (2-ply ser bare tårntap!).
+    state = Chess8x8State.from_fen("r5k1/5ppp/8/8/8/8/4RPPP/4R1K1 w - - 0 1")
+    agent = MinimaxMaterialAgent(depth=4, time_limit_sec=2.0)
+    assert agent.name == "Materiell-4ply"
+    action = agent.select_action(state, np.random.default_rng(0))
+    assert state.action_to_uci(action) == "e2e8"
+
