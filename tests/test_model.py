@@ -18,6 +18,7 @@ from sjakkbot.model import (
     count_parameters,
     masked_policy_probs,
     parameter_breakdown,
+    prepare_5x5_model_for_8x8,
 )
 
 
@@ -105,6 +106,17 @@ def test_default_model_size_and_5x5_to_8x8_transfer() -> None:
         assert logits_8.shape == (2, NUM_ACTION_PLANES * 64)  # (2, 4672)
         assert values_8.shape == (2,)
         assert torch.all(values_8 >= -1.0) and torch.all(values_8 <= 1.0)
+
+        # Etter prepare_5x5_model_for_8x8 skal kanal 15..19 ikke påvirke output før 8x8-trening
+        prepare_5x5_model_for_8x8(model)
+        assert torch.all(model.stem_conv.weight[:, 15:, :, :] == 0.0)
+        x_8x8_mod = x_8x8.clone()
+        x_8x8_mod[:, 15:, :, :] = 1.0
+        x_8x8_zero = x_8x8.clone()
+        x_8x8_zero[:, 15:, :, :] = 0.0
+        _, v_with_castle = model(x_8x8_mod)
+        _, v_without_castle = model(x_8x8_zero)
+        assert torch.allclose(v_with_castle, v_without_castle, atol=1e-6)
 
 
 def test_alphazero_net_forward_shapes_and_ranges() -> None:
