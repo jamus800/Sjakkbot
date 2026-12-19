@@ -1,4 +1,7 @@
-"""Tester for det klikkbare ipywidgets-sjakkbrettet i sjakkbot/play.py."""
+"""Tester for det nettleser-baserte drag-and-drop sjakkbrettet i sjakkbot/play.py."""
+
+import json
+import urllib.request
 
 import pytest
 import torch
@@ -6,7 +9,8 @@ import torch
 from sjakkbot.game import WHITE, GardnerState
 from sjakkbot.model import AlphaZeroNet
 from sjakkbot.play import (
-    InteractiveChessBoard,
+    ChessGameSession,
+    ChessWebApp,
     format_action,
     parse_human_move,
     render_5x5_svg,
@@ -38,33 +42,68 @@ def test_render_8x8_svg_and_san_or_uci_parsing() -> None:
     assert parse_human_move(state, "g1f3") == parse_human_move(state, "Nf3")
 
 
-def test_interactive_ipywidgets_board_click_move_hint_undo() -> None:
-    pytest.importorskip("ipywidgets")
+def test_chess_game_session_and_http_api() -> None:
     pytest.importorskip("chess")
 
     torch.manual_seed(0)
     small_model = AlphaZeroNet(num_res_blocks=1, num_channels=16)
 
-    # Test 8x8 klikk-for-å-flytte: klikk e2 (12), deretter e4 (28)
-    b8 = InteractiveChessBoard(small_model, board_mode="8x8", human_side="white", num_simulations=4)
-    assert b8.board_size == 8
-    b8.click_square(12)
-    assert b8.selected_sq == 12
-    b8.click_square(28)
-    assert len(b8.move_history) == 2
-    assert b8.move_history[0] == "e2e4"
-    assert b8.white_eval is not None
+    session = ChessGameSession(
+        model=small_model,
+        board_mode="8x8",
+        human_side="white",
+        num_simulations=4,
+        calibrate_8x8=True,
+    )
+    app = ChessWebApp(session=session, use_tunnel=False)
+    try:
+        # 1. Hent HTML-siden
+        with urllib.request.urlopen(f"{app.local_url}/") as resp:
+            html = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "AlphaZero Sjakkbot" in html
 
-    b8.do_hint()
-    assert len(b8.hint_squares) == 2
+        # 2. Hent startstilling (8x8)
+        with urllib.request.urlopen(f"{app.local_url}/api/state") as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+        assert snap["board_size"] == 8
+        assert len(snap["pieces"]) == 64
+        assert snap["bot_turn"] is False
+        assert "12" in snap["legal_moves"]  # e2
 
-    b8.do_undo()
-    assert len(b8.move_history) == 0
+        def post(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"{app.local_url}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as r:
+                return json.loads(r.read().decode("utf-8"))
 
-    # Test 5x5 klikk-for-å-flytte: klikk b2 (6), deretter b3 (11)
-    b5 = InteractiveChessBoard(small_model, board_mode="5x5", human_side="white", num_simulations=4)
-    assert b5.board_size == 5
-    b5.click_square(6)
-    b5.click_square(11)
-    assert len(b5.move_history) == 2
-    assert b5.move_history[0] == "b2b3"
+        # 3. Spill e2 -> e4 (12 -> 28), deretter la boten svare
+        snap = post("/api/move", {"from_sq": 12, "to_sq": 28})
+        assert snap["moves"] == ["e2e4"]
+        assert snap["bot_turn"] is True
+
+        snap = post("/api/bot_move", {})
+        assert len(snap["moves"]) == 2
+        assert snap["bot_turn"] is False
+        assert snap["eval"] is not None
+        assert len(snap["top_moves"]) >= 1
+
+        # 4. Tips og Angre
+        snap = post("/api/hint", {})
+        assert len(snap["hint"]) == 2
+
+        snap = post("/api/undo", {})
+        assert snap["moves"] == []
+
+        # 5. Bytt direkte til 5x5 og spill b2 -> b3 (6 -> 11)
+        snap = post("/api/reset", {"mode": "5x5"})
+        assert snap["board_size"] == 5
+        assert len(snap["pieces"]) == 25
+        snap = post("/api/move", {"from_sq": 6, "to_sq": 11})
+        assert snap["moves"] == ["b2b3"]
+    finally:
+        app.stop()
