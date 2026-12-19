@@ -507,10 +507,15 @@ class ChessGameSession:
             return self._snapshot_unlocked()
 
 
-def _verify_tunnel_url(url: str, timeout: float = 15.0) -> bool:
+def _verify_tunnel_url(
+    url: str,
+    timeout: float = 15.0,
+    probe_path: str = "/api/state",
+    expected_key: str = "board_size",
+) -> bool:
     """Verifiserer ende-til-ende at den offentlige tunnel-lenken faktisk svarer med HTTP 200 JSON."""
     deadline = time.monotonic() + timeout
-    probe_url = f"{url.rstrip('/')}/api/state"
+    probe_url = f"{url.rstrip('/')}{probe_path}"
     while time.monotonic() < deadline:
         try:
             req = urllib.request.Request(
@@ -520,7 +525,7 @@ def _verify_tunnel_url(url: str, timeout: float = 15.0) -> bool:
             with urllib.request.urlopen(req, timeout=4.0) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
-                    if "board_size" in data:
+                    if expected_key in data:
                         return True
         except Exception:
             pass
@@ -692,7 +697,10 @@ def _start_cloudflare_tunnel(port: int, timeout: float = 25.0) -> Tuple[subproce
 
 
 def _start_verified_tunnel(
-    port: int, timeout: float = 25.0
+    port: int,
+    timeout: float = 25.0,
+    probe_path: str = "/api/state",
+    expected_key: str = "board_size",
 ) -> Tuple[str, Optional[subprocess.Popen[str]], str]:
     """Prøver wildcard-DNS-tunneler først (`gradio.live` -> `lhr.life` -> `trycloudflare.com`)
     og bekrefter live HTTP 200 JSON før lenken returneres til brukeren!"""
@@ -708,7 +716,12 @@ def _start_verified_tunnel(
         proc: Optional[subprocess.Popen[str]] = None
         try:
             proc, url = starter()
-            if _verify_tunnel_url(url, timeout=verify_timeout):
+            if _verify_tunnel_url(
+                url,
+                timeout=verify_timeout,
+                probe_path=probe_path,
+                expected_key=expected_key,
+            ):
                 if extra_dns_wait > 0:
                     time.sleep(extra_dns_wait)
                 return name, proc, url
