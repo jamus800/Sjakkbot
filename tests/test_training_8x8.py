@@ -167,3 +167,108 @@ def test_minimax_4ply_8x8_finds_mate_in_two() -> None:
     action = agent.select_action(state, np.random.default_rng(0))
     assert state.action_to_uci(action) == "e2e8"
 
+
+def test_mcts_tree_reuse_accumulates_visits_and_detaches_parent() -> None:
+    pytest.importorskip("chess")
+    from sjakkbot.chess8x8 import Chess8x8State
+    from sjakkbot.mcts import MCTS
+
+    torch.manual_seed(0)
+    model = AlphaZeroNet(num_res_blocks=1, num_channels=16)
+    mcts = MCTS.from_model(model, config=MCTSConfig(num_simulations=10, use_amp=False))
+
+    st1 = Chess8x8State.initial()
+    res1 = mcts.search(st1, add_noise=False)
+    assert res1.root_node is not None
+    action = res1.select_action(temperature=0.0)
+    child = res1.root_node.children[action]
+    carried_visits = child.visit_count
+    assert carried_visits >= 1
+
+    st2 = st1.step(action)
+    res2 = mcts.search(st2, add_noise=False, num_simulations=6, reuse_root=child)
+    assert res2.root_node is child
+    assert child.parent is None
+    assert child.parent_action is None
+    assert child.visit_count == carried_visits + 6
+
+
+def test_playout_cap_late_weighting_and_buffer_compat(tmp_path: Path) -> None:
+    pytest.importorskip("chess")
+    from sjakkbot.chess8x8 import ACTION_SIZE_8X8, BOARD_SIZE_8X8
+    from sjakkbot.model import compute_alphazero_loss
+    from sjakkbot.replay_buffer import ReplayBuffer
+
+    torch.manual_seed(4)
+    model = AlphaZeroNet(num_res_blocks=1, num_channels=16)
+    mcts_cfg = MCTSConfig(num_simulations=6, dirichlet_alpha=0.3, use_amp=False)
+    sp_cfg = SelfPlayConfig(
+        board_mode="8x8",
+        num_games=4,
+        parallel_games=4,
+        num_workers=2,
+        temp_threshold_ply=4,
+        max_plies=10,
+        max_halfmove_clock=100,
+        use_tree_reuse=True,
+        full_search_prob=0.5,
+        fast_simulations=2,
+        value_weight_early=0.5,
+        value_weight_late=1.5,
+    )
+    samples, stats = play_selfplay_games(
+        model=model,
+        mcts_config=mcts_cfg,
+        selfplay_config=sp_cfg,
+        rng=np.random.default_rng(123),
+    )
+    assert stats.num_games == 4
+    assert stats.full_search_moves + stats.fast_search_moves == len(samples)
+    assert all(s.policy_weight in (0.0, 1.0) for s in samples)
+    assert all(0.5 - 1e-6 <= s.value_weight <= 1.5 + 1e-6 for s in samples)
+    assert any(abs(s.value_weight - 0.5) < 1e-5 for s in samples)
+    assert any(abs(s.value_weight - 1.5) < 1e-5 for s in samples)
+
+    # Sjekk vektet loss: policy_weights == 0 skal gi eksakt 0.0 (ingen NaN)
+    logits = torch.zeros((2, 5))
+    v_pred = torch.tensor([0.0, 0.0])
+    t_pol = torch.tensor([[1.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0, 0.0]])
+    t_val = torch.tensor([1.0, 0.0])
+    tot, vl, pl = compute_alphazero_loss(
+        logits,
+        v_pred,
+        t_pol,
+        t_val,
+        policy_weights=torch.tensor([0.0, 0.0]),
+        value_weights=torch.tensor([0.5, 1.5]),
+    )
+    assert float(pl.item()) == 0.0
+    assert np.isclose(float(vl.item()), (0.5 * 1.0 + 1.5 * 0.0) / 2.0, atol=1e-6)
+    assert np.isclose(float(tot.item()), float(vl.item()), atol=1e-6)
+
+    # Sjekk ReplayBuffer lagring + lasting + krymping (og bakoverkompatibilitet uten vekt-nøkler)
+    buf = ReplayBuffer(
+        capacity=50,
+        state_shape=(NUM_INPUT_PLANES, BOARD_SIZE_8X8, BOARD_SIZE_8X8),
+        action_size=ACTION_SIZE_8X8,
+    )
+    buf.extend(samples)
+    buf_path = str(tmp_path / "buf_v2.npz")
+    buf.save(buf_path)
+
+    shrunk = ReplayBuffer.load(buf_path, capacity=10)
+    assert len(shrunk) == 10
+    _, _, _, pw_b, vw_b = shrunk.sample_batch(6, rng=np.random.default_rng(1), return_weights=True)
+    assert pw_b.shape == (6,) and vw_b.shape == (6,)
+
+    # Simuler eldre v1 .npz uten policy_weights/value_weights
+    legacy_path = str(tmp_path / "buf_v1_legacy.npz")
+    with np.load(buf_path, allow_pickle=False) as orig:
+        keep_keys = {k: orig[k] for k in orig.files if k not in ("policy_weights", "value_weights")}
+    np.savez_compressed(legacy_path, **keep_keys)
+    loaded_legacy = ReplayBuffer.load(legacy_path, capacity=10)
+    _, _, _, pw_leg, vw_leg = loaded_legacy.sample_batch(4, rng=np.random.default_rng(2), return_weights=True)
+    assert np.allclose(pw_leg, 1.0)
+    assert np.allclose(vw_leg, 1.0)
+
+

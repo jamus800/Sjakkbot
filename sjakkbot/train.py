@@ -95,6 +95,13 @@ class TrainConfig:
     max_plies: int = 150            # 150 på 5x5, 200 på 8x8
     max_halfmove_clock: int = 50    # 50 på 5x5, 100 på 8x8
 
+    # KataGo-oppgraderinger (v2)
+    use_tree_reuse: bool = False
+    full_search_prob: float = 1.0   # 1.0 = fast søk; 0.25 = Playout Cap Randomization
+    fast_simulations: int = 48      # Raskt søk på ikke-fulle trekk
+    value_weight_early: float = 1.0 # Value-loss vekt i åpningen (f.eks. 0.5 i 8x8 v2)
+    value_weight_late: float = 1.0  # Value-loss vekt i sluttspillet (f.eks. 1.5 i 8x8 v2)
+
     # Replay buffer og gradient-oppdatering
     replay_buffer_capacity: int = 80_000
     batch_size: int = 256
@@ -128,20 +135,25 @@ class TrainConfig:
             "board_mode": "8x8",
             "init_weights_path": init_weights_path,
             "prepare_5x5_transfer": True,
-            "games_per_iteration": 64,
-            "parallel_games": 64,
-            "num_workers": 1,
-            "num_simulations": 100,
+            "games_per_iteration": 192,
+            "parallel_games": 192,
+            "num_workers": 6,
+            "num_simulations": 350,         # Dype Playout-Cap-søk (25 % av trekk -> skarp policy!)
+            "fast_simulations": 48,         # Raske søk (75 % av trekk -> høy fart & ferske partier!)
+            "full_search_prob": 0.25,
+            "use_tree_reuse": True,         # Gjenbruk søketreet mellom trekk (+25–40 % gratis dybde)
+            "value_weight_early": 0.5,      # Lavere value-vekt i støyete åpning
+            "value_weight_late": 1.5,       # 3x høyere value-vekt i avgjørende sluttspill!
             "c_puct": 1.5,
             "dirichlet_alpha": 0.3,
             "dirichlet_epsilon": 0.25,
             "temp_threshold_ply": 24,
             "max_plies": 200,
             "max_halfmove_clock": 100,
-            "replay_buffer_capacity": 250_000,
+            "replay_buffer_capacity": 150_000,
             "batch_size": 256,
-            "train_steps_per_iteration": 350,
-            "learning_rate": 5e-4,  # Skånsom LR ved videreutvikling fra forankret 5x5-modell
+            "train_steps_per_iteration": 400,
+            "learning_rate": 5e-4,  # Skånsom LR ved videreutvikling fra forankret modell
             "weight_decay": 1e-4,
             "max_grad_norm": 1.0,
             "use_amp": True,
@@ -341,19 +353,21 @@ class Trainer:
         policy_loss_sum = 0.0
 
         for _ in range(num_steps):
-            states_np, policies_np, values_np = self.buffer.sample_batch(
-                self.config.batch_size, rng=self.rng
+            states_np, policies_np, values_np, p_weights_np, v_weights_np = self.buffer.sample_batch(
+                self.config.batch_size, rng=self.rng, return_weights=True
             )
             x = torch.from_numpy(states_np).to(self.device, non_blocking=True)
             target_p = torch.from_numpy(policies_np).to(self.device, non_blocking=True)
             target_v = torch.from_numpy(values_np).to(self.device, non_blocking=True)
+            pw = torch.from_numpy(p_weights_np).to(self.device, non_blocking=True)
+            vw = torch.from_numpy(v_weights_np).to(self.device, non_blocking=True)
 
             self.optimizer.zero_grad(set_to_none=True)
             if self._use_cuda_amp and self._scaler is not None:
                 with torch.amp.autocast("cuda", dtype=torch.float16):
                     logits, values = self.model(x)
                     total_loss, value_loss, policy_loss = compute_alphazero_loss(
-                        logits, values, target_p, target_v
+                        logits, values, target_p, target_v, policy_weights=pw, value_weights=vw
                     )
                 self._scaler.scale(total_loss).backward()
                 self._scaler.unscale_(self.optimizer)
@@ -365,7 +379,7 @@ class Trainer:
             else:
                 logits, values = self.model(x)
                 total_loss, value_loss, policy_loss = compute_alphazero_loss(
-                    logits, values, target_p, target_v
+                    logits, values, target_p, target_v, policy_weights=pw, value_weights=vw
                 )
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(
@@ -480,7 +494,7 @@ class Trainer:
         iter_t0 = time.perf_counter()
         self.iteration += 1
 
-        # 1. Parallelt selvspill på GPU (1 eller flere CPU-arbeidere)
+        # 1. Parallelt selvspill på GPU (1 eller flere CPU-arbeidere + KataGo v2)
         sp_cfg = SelfPlayConfig(
             board_mode=self.config.board_mode,
             num_games=self.config.games_per_iteration,
@@ -489,6 +503,11 @@ class Trainer:
             temp_threshold_ply=self.config.temp_threshold_ply,
             max_plies=self.config.max_plies,
             max_halfmove_clock=self.config.max_halfmove_clock,
+            use_tree_reuse=self.config.use_tree_reuse,
+            full_search_prob=self.config.full_search_prob,
+            fast_simulations=self.config.fast_simulations,
+            value_weight_early=self.config.value_weight_early,
+            value_weight_late=self.config.value_weight_late,
         )
         # På 8x8 lønner FP16 seg allerede fra batch >= 32 (på 5x5 fra >= 64)
         amp_batch_threshold = 32 if self.board_size == 8 else 64
@@ -540,6 +559,8 @@ class Trainer:
                 "reasons": sp_stats.reasons,
                 "elapsed_sec": sp_stats.elapsed_sec,
                 "moves_per_sec": sp_stats.moves_per_sec,
+                "full_search_moves": sp_stats.full_search_moves,
+                "fast_search_moves": sp_stats.fast_search_moves,
             },
             "train": train_metrics,
             "eval": eval_metrics,

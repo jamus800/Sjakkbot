@@ -119,8 +119,9 @@ class MCTSResult:
     """Resultatet av et MCTS-søk fra én stilling."""
 
     visit_counts: Dict[int, int]
-    visit_probs: np.ndarray   # Normalisert besøksfordeling π (form: (ACTION_SIZE,)) til trening
-    root_value: float         # Estimert stillingsverdi i [-1, +1] for spilleren i trekket
+    visit_probs: np.ndarray              # Normalisert besøksfordeling π til trening
+    root_value: float                    # Estimert stillingsverdi i [-1, +1] for spilleren i trekket
+    root_node: Optional[MCTSNode] = None # Brukes til MCTS Tree Reuse mellom trekk i selvspill
 
     def select_action(
         self,
@@ -232,16 +233,37 @@ class MCTS:
 
         return cls(evaluator=_eval_batch, config=cfg, rng=rng)
 
-    def search(self, state: GardnerState, add_noise: bool = False) -> MCTSResult:
-        """Kjører MCTS på én stilling."""
-        return self.search_batch([state], add_noise=add_noise)[0]
+    def search(
+        self,
+        state: GardnerState,
+        add_noise: bool = False,
+        num_simulations: Optional[int] = None,
+        reuse_root: Optional[MCTSNode] = None,
+    ) -> MCTSResult:
+        """Kjører MCTS på én stilling (valgfritt med gjenbrukt søketre og egen dybde)."""
+        reuse_list = [reuse_root] if reuse_root is not None else None
+        return self.search_batch(
+            [state],
+            add_noise=add_noise,
+            num_simulations=num_simulations,
+            reuse_roots=reuse_list,
+        )[0]
 
     def search_batch(
         self,
         states: Sequence[GardnerState],
         add_noise: bool = False,
+        num_simulations: Optional[int] = None,
+        reuse_roots: Optional[Sequence[Optional[MCTSNode]]] = None,
     ) -> List[MCTSResult]:
-        """Kjører uavhengige MCTS-søk på mange stillinger parallelt med samlet GPU-batching."""
+        """Kjører uavhengige MCTS-søk på mange stillinger parallelt med samlet GPU-batching.
+
+        Støtter:
+        - `num_simulations`: overstyrer antall simuleringer for akkurat denne batchen
+          (brukes av KataGos Playout Cap Randomization).
+        - `reuse_roots`: gjenbruker eksisterende undertrær fra forrige trekk (Tree Reuse)
+          slik at allerede utførte simuleringer ikke går tapt!
+        """
         if not states:
             return []
 
@@ -251,15 +273,34 @@ class MCTS:
                     f"Kan ikke kjøre MCTS på en avsluttet stilling ({st.get_termination_reason()})."
                 )
 
-        # 1. Utvid alle røttene i én felles GPU-batch
-        roots = [MCTSNode(state=st) for st in states]
-        root_probs_batch, root_values_batch = self.evaluator(states)
+        # 1. Opprett eller gjenbruk røtter (kutt forelder-peker for å frigjøre gammelt tre fra RAM)
+        roots: List[MCTSNode] = []
+        if reuse_roots is not None:
+            if len(reuse_roots) != len(states):
+                raise ValueError("reuse_roots må ha eksakt samme lengde som states.")
+            for st, r_node in zip(states, reuse_roots):
+                if r_node is not None:
+                    r_node.parent = None
+                    r_node.parent_action = None
+                    r_node.state = st
+                    roots.append(r_node)
+                else:
+                    roots.append(MCTSNode(state=st))
+        else:
+            roots = [MCTSNode(state=st) for st in states]
 
-        for root, probs, val in zip(roots, root_probs_batch, root_values_batch):
-            root.expand(probs)
-            root.visit_count = 1
-            root.value_sum = float(val)
-            if add_noise:
+        # Utvid kun røtter som ikke allerede er utvidet (sparer GPU-kall ved Tree Reuse!)
+        unexpanded = [r for r in roots if not r.is_expanded]
+        if unexpanded:
+            unexpanded_states = [r.state for r in unexpanded]
+            root_probs_batch, root_values_batch = self.evaluator(unexpanded_states)  # type: ignore[arg-type]
+            for root, probs, val in zip(unexpanded, root_probs_batch, root_values_batch):
+                root.expand(probs)
+                root.visit_count = 1
+                root.value_sum = float(val)
+
+        if add_noise:
+            for root in roots:
                 _add_dirichlet_noise(
                     root,
                     alpha=self.config.dirichlet_alpha,
@@ -267,9 +308,10 @@ class MCTS:
                     rng=self.rng,
                 )
 
-        # 2. Kjør `num_simulations` simuleringer i takt over alle røttene
+        # 2. Kjør `sims` simuleringer i takt over alle røttene
+        sims = self.config.num_simulations if num_simulations is None else int(num_simulations)
         c_puct = self.config.c_puct
-        for _ in range(self.config.num_simulations):
+        for _ in range(sims):
             leaves_to_eval: List[MCTSNode] = []
             states_to_eval: List[GardnerState] = []
 
@@ -315,6 +357,7 @@ class MCTS:
                     visit_counts=visit_counts,
                     visit_probs=visit_probs,
                     root_value=root.q_value,
+                    root_node=root,
                 )
             )
         return results

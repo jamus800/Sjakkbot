@@ -1,24 +1,22 @@
-"""Minneeffektivt Replay Buffer for AlphaZero-trening (5x5 og 8x8).
+"""Minneeffektivt Replay Buffer for AlphaZero-trening (5x5 og 8x8, inkl. vekting).
 
 Hvorfor trenger AlphaZero et Replay Buffer?
 - Hvis nettverket bare trente på partiene fra *siste* iterasjon, ville det raskt
   overtilpasse seg (overfitte) til de få åpningene som skjedde akkurat da, og
   glemme taktikker det lærte tidligere.
-- Ved å trekke tilfeldige minibatches fra et vindu av de siste f.eks. 80 000
-  stillingene får vi stabil og jevn læring.
+- Ved å trekke tilfeldige minibatches fra et rullerende vindu (f.eks. 150 000
+  stillinger) får vi både stabil læring og rask utskiftning av gamle, svake partier.
 
-Minneoptimalisering:
-- En rå policy-vektor har 1825 tall (4672 i 8x8), men bare ~10–25 av dem er > 0!
-- Vi lagrer derfor policyen som to bittesmå lister med kun de besøkte indeksene
-  og sannsynlighetene deres. Da tar 80 000 stillinger bare ~10–15 MB på disk
-  (lagres til Google Drive på under 1 sekund) og fungerer likt for 5x5 og 8x8.
+Støtter per-eksempel vekter:
+- `policy_weight`: `1.0` på dype MCTS-søk (Playout Cap Randomization), `0.0` på raske søk.
+- `value_weight`: f.eks. `0.5` tidlig i partiet → `1.5` nær slutten av partiet.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -30,6 +28,8 @@ class TrainingSample:
     state_tensor: np.ndarray  # Form: (C, H, W), float32
     policy: np.ndarray        # Form: (action_size,), float32 (summerer til 1.0)
     value: float              # Faktisk partiutfall z i {-1.0, 0.0, +1.0} for spilleren i trekket
+    policy_weight: float = 1.0  # 1.0 på dype søk, 0.0 på raske Playout-Cap-trekk
+    value_weight: float = 1.0   # Tidsvekt i partiet (f.eks. 0.5 i åpningen -> 1.5 i sluttspillet)
 
 
 class ReplayBuffer:
@@ -50,6 +50,8 @@ class ReplayBuffer:
         # Brett-tensorer lagres som float16 (halverer RAM, eksakt for 0/1 brikkeplan)
         self._states = np.zeros((capacity, *state_shape), dtype=np.float16)
         self._values = np.zeros((capacity,), dtype=np.float32)
+        self._policy_weights = np.ones((capacity,), dtype=np.float32)
+        self._value_weights = np.ones((capacity,), dtype=np.float32)
         # Sparsom policy: hver plass lagrer (indekser[int32], sannsynligheter[float32])
         self._policy_indices: List[Optional[np.ndarray]] = [None] * capacity
         self._policy_probs: List[Optional[np.ndarray]] = [None] * capacity
@@ -65,6 +67,8 @@ class ReplayBuffer:
         idx = self._write_pos
         self._states[idx] = sample.state_tensor.astype(np.float16, copy=False)
         self._values[idx] = float(sample.value)
+        self._policy_weights[idx] = float(sample.policy_weight)
+        self._value_weights[idx] = float(sample.value_weight)
 
         nz_indices = np.flatnonzero(sample.policy > 0.0).astype(np.int32)
         nz_probs = sample.policy[nz_indices].astype(np.float32)
@@ -88,8 +92,12 @@ class ReplayBuffer:
         self,
         batch_size: int,
         rng: Optional[np.random.Generator] = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Trekker en tilfeldig minibatch `(states, policies, values)` til PyTorch-trening."""
+        return_weights: bool = False,
+    ) -> Union[
+        Tuple[np.ndarray, np.ndarray, np.ndarray],
+        Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ]:
+        """Trekker en tilfeldig minibatch `(states, policies, values[, p_weights, v_weights])`."""
         if self._size == 0:
             raise ValueError("Kan ikke trekke batch fra et tomt ReplayBuffer.")
 
@@ -107,10 +115,18 @@ class ReplayBuffer:
             if p_idx is not None and p_val is not None:
                 batch_policies[row_i, p_idx] = p_val
 
+        if return_weights:
+            return (
+                batch_states,
+                batch_policies,
+                batch_values,
+                self._policy_weights[indices].copy(),
+                self._value_weights[indices].copy(),
+            )
         return batch_states, batch_policies, batch_values
 
     def save(self, filepath: str) -> None:
-        """Lagrer hele bufferet atomisk til en komprimert `.npz`-fil (trygt på Google Drive)."""
+        """Lagrer hele bufferet atomisk til en komprimert `.npz`-fil."""
         n = self._size
         offsets = np.zeros(n + 1, dtype=np.int64)
         idx_chunks: List[np.ndarray] = []
@@ -130,13 +146,14 @@ class ReplayBuffer:
         flat_probs = np.concatenate(prob_chunks) if prob_chunks else np.zeros(0, dtype=np.float32)
 
         os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
-        # np.savez_compressed legger til .npz hvis den ikke ender på .npz -> bruk open() direkte
         tmp_path = filepath + ".tmp"
         with open(tmp_path, "wb") as f:
             np.savez_compressed(
                 f,
                 states=self._states[:n],
                 values=self._values[:n],
+                policy_weights=self._policy_weights[:n],
+                value_weights=self._value_weights[:n],
                 flat_indices=flat_indices,
                 flat_probs=flat_probs,
                 offsets=offsets,
@@ -150,7 +167,7 @@ class ReplayBuffer:
 
     @classmethod
     def load(cls, filepath: str, capacity: Optional[int] = None) -> "ReplayBuffer":
-        """Laster inn et tidligere lagret ReplayBuffer fra `.npz`-fil."""
+        """Laster inn et tidligere lagret ReplayBuffer (bakoverkompatibel med eldre `.npz`-filer)."""
         with np.load(filepath, allow_pickle=False) as data:
             saved_capacity, action_size, write_pos, size = [int(v) for v in data["meta"]]
             state_shape = tuple(int(v) for v in data["state_shape"])
@@ -164,6 +181,17 @@ class ReplayBuffer:
 
             states = data["states"]
             values = data["values"]
+            # Eldre v1-buffere mangler vekt-felt -> fall trygt tilbake til 1.0
+            policy_weights = (
+                data["policy_weights"]
+                if "policy_weights" in data.files
+                else np.ones((size,), dtype=np.float32)
+            )
+            value_weights = (
+                data["value_weights"]
+                if "value_weights" in data.files
+                else np.ones((size,), dtype=np.float32)
+            )
             flat_indices = data["flat_indices"]
             flat_probs = data["flat_probs"]
             offsets = data["offsets"]
@@ -171,6 +199,8 @@ class ReplayBuffer:
             if target_capacity >= size:
                 buf._states[:size] = states
                 buf._values[:size] = values
+                buf._policy_weights[:size] = policy_weights
+                buf._value_weights[:size] = value_weights
                 for i in range(size):
                     start = int(offsets[i])
                     end = int(offsets[i + 1])
@@ -182,7 +212,7 @@ class ReplayBuffer:
                 else:
                     buf._write_pos = size % target_capacity
             else:
-                # Hvis brukeren reduserte kapasiteten: behold de nyeste `target_capacity` prøvene
+                # Hvis brukeren reduserte kapasiteten (f.eks. 250k -> 150k): behold de nyeste!
                 ordered_indices = (
                     [(write_pos + k) % size for k in range(size)]
                     if size == saved_capacity
@@ -192,6 +222,8 @@ class ReplayBuffer:
                 for new_i, old_i in enumerate(keep):
                     buf._states[new_i] = states[old_i]
                     buf._values[new_i] = values[old_i]
+                    buf._policy_weights[new_i] = policy_weights[old_i]
+                    buf._value_weights[new_i] = value_weights[old_i]
                     start = int(offsets[old_i])
                     end = int(offsets[old_i + 1])
                     buf._policy_indices[new_i] = flat_indices[start:end].copy()

@@ -201,14 +201,37 @@ def compute_alphazero_loss(
     value_pred: torch.Tensor,
     target_policy: torch.Tensor,
     target_value: torch.Tensor,
+    policy_weights: Optional[torch.Tensor] = None,
+    value_weights: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Beregner AlphaZeros kombinerte tapsfunksjon i full float32-presisjon:
 
-        total_loss = value_loss (MSE) + policy_loss (Cross-Entropy)
+        total_loss = value_loss (vektet MSE) + policy_loss (vektet Cross-Entropy)
+
+    Støtter per-eksempel vekter for:
+    - Playout Cap Randomization (`policy_weights = 0` på raske trekk, `1` på dype søk)
+    - Sluttspill-vekting av verdihodet (`value_weights` høyere mot slutten av partiet).
     """
-    value_loss = F.mse_loss(value_pred.float(), target_value.float())
+    per_sample_val = (value_pred.float() - target_value.float()) ** 2
+    if value_weights is not None:
+        vw = value_weights.float()
+        value_loss = (per_sample_val * vw).sum() / vw.sum().clamp_min(1e-8)
+    else:
+        value_loss = per_sample_val.mean()
+
     log_probs = F.log_softmax(policy_logits.float(), dim=-1)
-    policy_loss = -(target_policy.float() * log_probs).sum(dim=-1).mean()
+    per_sample_pol = -(target_policy.float() * log_probs).sum(dim=-1)
+    if policy_weights is not None:
+        pw = policy_weights.float()
+        pw_sum = pw.sum()
+        policy_loss = torch.where(
+            pw_sum > 1e-8,
+            (per_sample_pol * pw).sum() / pw_sum.clamp_min(1e-8),
+            torch.zeros((), dtype=per_sample_pol.dtype, device=per_sample_pol.device),
+        )
+    else:
+        policy_loss = per_sample_pol.mean()
+
     total_loss = value_loss + policy_loss
     return total_loss, value_loss, policy_loss
 
