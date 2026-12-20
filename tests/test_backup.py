@@ -60,5 +60,47 @@ def test_export_anchor_and_backup_http_download(tmp_path) -> None:
         with zipfile.ZipFile(zip_dl, "r") as zf:
             names = set(zf.namelist())
             assert {"latest.pt", "history.json", "5x5_v1_anchor_iter5.pt"}.issubset(names)
+
+        # 3. Test 1-klikks chunked ZIP-gjenoppretting til en ny tom mappe
+        from sjakkbot.backup import RestoreWebApp
+
+        restored_dir = tmp_path / "restored_8x8"
+        r_app = RestoreWebApp(
+            target_dir=str(restored_dir),
+            staging_dir=str(tmp_path / "r_stage"),
+            use_tunnel=False,
+        )
+        try:
+            req_init = urllib.request.Request(f"{r_app.local_url}/api/upload_init", method="POST")
+            with urllib.request.urlopen(req_init) as r:
+                assert json.loads(r.read().decode("utf-8"))["ok"] is True
+
+            # Send ZIP-en i to biter
+            mid = len(zip_bytes) // 2
+            for part in (zip_bytes[:mid], zip_bytes[mid:]):
+                req_chunk = urllib.request.Request(
+                    f"{r_app.local_url}/api/upload_chunk",
+                    data=part,
+                    headers={"Content-Type": "application/octet-stream"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_chunk) as r:
+                    assert json.loads(r.read().decode("utf-8"))["ok"] is True
+
+            req_fin = urllib.request.Request(
+                f"{r_app.local_url}/api/upload_finish",
+                data=json.dumps({"filename": "backup.zip"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_fin) as r:
+                fin = json.loads(r.read().decode("utf-8"))
+            assert fin["ok"] is True
+            assert fin["iteration"] == 5
+            assert fin["total_games"] == 640
+            assert (restored_dir / "latest.pt").is_file()
+            assert (restored_dir / "history.json").is_file()
+        finally:
+            r_app.stop()
     finally:
         app.stop()
